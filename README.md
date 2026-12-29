@@ -4,6 +4,7 @@ A fast, embeddable download engine for Rust applications. Supports HTTP/HTTPS wi
 
 [![Crates.io](https://img.shields.io/crates/v/gosh-dl.svg)](https://crates.io/crates/gosh-dl)
 [![Documentation](https://docs.rs/gosh-dl/badge.svg)](https://docs.rs/gosh-dl)
+[![Docs available on Context7](https://img.shields.io/badge/Context7-docs%20available-blue.svg)](https://context7.com/goshitsarch-eng/gosh-dl)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ## Why gosh-dl?
