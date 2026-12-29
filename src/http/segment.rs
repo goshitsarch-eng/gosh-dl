@@ -26,12 +26,6 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-/// Minimum segment size (1 MiB)
-pub const MIN_SEGMENT_SIZE: u64 = 1024 * 1024;
-
-/// Default number of connections per download
-pub const DEFAULT_CONNECTIONS: usize = 16;
-
 /// Progress update interval
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -442,7 +436,7 @@ impl SegmentedDownload {
                     request = request.header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY);
 
                     // Send request
-                    let sent = request.send();
+                    let sent = super::connection::send(request);
                     #[cfg(feature = "recursive-http")]
                     let sent = super::crawl::scoped(redirect_scope.as_ref(), sent);
                     let response = match cancellable(&cancel_token, sent).await {
@@ -1244,10 +1238,8 @@ pub(crate) async fn probe_with_get_fallback(
 async fn probe_head(
     request: reqwest::RequestBuilder,
 ) -> std::result::Result<(ServerCapabilities, reqwest::Url), ProbeFailure> {
-    let response = request
-        .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY)
-        .send()
-        .await?;
+    let request = request.header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY);
+    let response = super::connection::send(request).await?;
 
     if !response.status().is_success() {
         return Err(ProbeFailure::status(&response, "HEAD request"));
@@ -1265,11 +1257,10 @@ async fn probe_head(
 async fn probe_ranged_get(
     request: reqwest::RequestBuilder,
 ) -> std::result::Result<(ServerCapabilities, reqwest::Url), ProbeFailure> {
-    let response = request
+    let request = request
         .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY)
-        .header("Range", "bytes=0-0")
-        .send()
-        .await?;
+        .header("Range", "bytes=0-0");
+    let response = super::connection::send(request).await?;
 
     let status = response.status();
     let url = response.url().clone();

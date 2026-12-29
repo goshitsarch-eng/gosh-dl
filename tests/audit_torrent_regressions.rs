@@ -4,13 +4,17 @@
 mod mock_peer;
 mod test_helpers;
 
+#[cfg(feature = "http")]
 use std::sync::Arc;
 use std::time::Duration;
 
 use gosh_dl::torrent::{BencodeValue, Metainfo};
-use gosh_dl::{DownloadEngine, DownloadId, DownloadOptions, DownloadState, EngineConfig};
+#[cfg(feature = "http")]
+use gosh_dl::DownloadId;
+use gosh_dl::{DownloadEngine, DownloadOptions, DownloadState, EngineConfig};
 use tempfile::TempDir;
 
+#[cfg(feature = "http")]
 use mock_peer::{MockPeer, MockPeerConfig};
 use test_helpers::TestTorrentBuilder;
 
@@ -56,6 +60,7 @@ fn set_announce(torrent: &[u8], announce: Option<&str>) -> Vec<u8> {
     value.encode()
 }
 
+#[cfg(feature = "http")]
 async fn wait_for(
     engine: &DownloadEngine,
     id: DownloadId,

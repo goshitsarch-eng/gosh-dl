@@ -30,26 +30,14 @@ const MAX_PEERS_PER_LIST: usize = 100;
 /// Maximum peers we put in one outgoing `added` / `dropped` list (BEP 11).
 const MAX_PEERS_PER_SEND: usize = 50;
 
-/// PEX flag bits for the added.f field.
-pub mod flags {
-    /// Peer prefers encrypted connections.
-    pub const PREFERS_ENCRYPTION: u8 = 0x01;
-    /// Peer is a seeder (has all pieces).
-    pub const IS_SEEDER: u8 = 0x02;
-    /// Peer supports uTP (UDP transport).
-    pub const SUPPORTS_UTP: u8 = 0x04;
-    /// Peer supports holepunch extension.
-    pub const SUPPORTS_HOLEPUNCH: u8 = 0x08;
-    /// Connection was outgoing (we initiated).
-    pub const IS_OUTGOING: u8 = 0x10;
-}
-
 /// A PEX message containing peer additions and removals.
 #[derive(Debug, Clone, Default)]
 pub struct PexMessage {
     /// Added IPv4 peers.
     pub added: Vec<SocketAddr>,
-    /// Flags for added IPv4 peers (one byte per peer).
+    /// Flags for added IPv4 peers (one byte per peer): `0x01` prefers
+    /// encryption, `0x02` is a seeder, `0x04` supports uTP, `0x08` supports
+    /// holepunching, `0x10` was connected to by the sender.
     pub added_flags: Vec<u8>,
     /// Dropped IPv4 peers.
     pub dropped: Vec<SocketAddr>,
@@ -221,7 +209,9 @@ impl PexMessage {
 ///
 /// At most [`MAX_PEERS_PER_LIST`] addresses are returned.
 fn parse_compact_peers_v4(data: &[u8]) -> Vec<SocketAddr> {
-    data.chunks_exact(6)
+    data.as_chunks::<6>()
+        .0
+        .iter()
         .take(MAX_PEERS_PER_LIST)
         .map(|chunk| {
             let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
@@ -235,7 +225,9 @@ fn parse_compact_peers_v4(data: &[u8]) -> Vec<SocketAddr> {
 ///
 /// At most [`MAX_PEERS_PER_LIST`] addresses are returned.
 fn parse_compact_peers_v6(data: &[u8]) -> Vec<SocketAddr> {
-    data.chunks_exact(18)
+    data.as_chunks::<18>()
+        .0
+        .iter()
         .take(MAX_PEERS_PER_LIST)
         .map(|chunk| {
             let ip_bytes: [u8; 16] = chunk[0..16].try_into().unwrap();

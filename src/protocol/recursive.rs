@@ -17,10 +17,16 @@ pub struct RecursiveOptions {
     /// are followed while `depth < max_depth`, so `max_depth: 1` downloads
     /// the files linked from the root page only; `0` disables crawling.
     pub max_depth: usize,
-    /// Restrict discovery to the root URL's origin (scheme, host, and port),
-    /// so headers and cookies given for the root are never replayed to
-    /// another port or over a different scheme.
+    /// Restrict discovery and downloads to the root URL's origin (scheme,
+    /// host, and port).
     pub same_host_only: bool,
+    /// Send the headers, cookies, referer, and URL credentials given for the
+    /// root to other origins too, if `same_host_only` is off. By default they
+    /// only go to the origin of the root URL, and requests that lead
+    /// elsewhere, directly or by redirect, are made without them. Enable this
+    /// only if you trust every host the root links to.
+    #[serde(default)]
+    pub share_headers_across_hosts: bool,
     /// Optional path prefix that discovered URLs must remain under.
     pub allowed_prefix: Option<String>,
     /// Glob-like include patterns evaluated against discovered paths.
@@ -47,6 +53,7 @@ impl Default for RecursiveOptions {
         Self {
             max_depth: 16,
             same_host_only: true,
+            share_headers_across_hosts: false,
             allowed_prefix: None,
             include_patterns: Vec::new(),
             exclude_patterns: Vec::new(),

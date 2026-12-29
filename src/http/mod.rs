@@ -614,7 +614,7 @@ impl HttpDownloader {
             // 429, 5xx) is retried with the same back-off as a mid-stream
             // failure; the segmented path already did this, so only small or
             // non-range downloads used to fail on the first hiccup.
-            let sent = attempt_request.send();
+            let sent = connection::send(attempt_request);
             #[cfg(feature = "recursive-http")]
             let sent = crate::http::crawl::scoped(redirect_scope.as_ref(), sent);
             let response = match cancellable(&cancel_token, sent).await? {

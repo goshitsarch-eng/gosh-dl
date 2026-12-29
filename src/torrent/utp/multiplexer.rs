@@ -114,6 +114,7 @@ impl UtpMux {
     }
 
     /// Number of registered (accepted or connected) connections.
+    #[cfg(test)]
     pub(crate) fn connection_count(&self) -> usize {
         self.connections.read().len()
     }

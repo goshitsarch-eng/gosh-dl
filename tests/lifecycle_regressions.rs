@@ -113,6 +113,9 @@ struct Request {
     path: String,
     /// Inclusive bounds of the `Range` header; an open end is `None`.
     range: Option<(usize, Option<usize>)>,
+    /// The whole request head, in lower case.
+    #[cfg(feature = "recursive-http")]
+    head: String,
 }
 
 /// Read one request head from `sock`.
@@ -138,6 +141,8 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
             let (start, end) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
             Some((start.parse().ok()?, end.parse().ok()))
         }),
+        #[cfg(feature = "recursive-http")]
+        head: text.to_ascii_lowercase(),
     })
 }
 
@@ -860,4 +865,130 @@ async fn out_of_scope_redirects_are_not_followed_with_the_callers_headers() {
     );
     assert_eq!(foreign_hits.load(Ordering::SeqCst), 0, "during download");
     engine.shutdown().await.unwrap();
+}
+
+/// Original failure: with `same_host_only: false`, every host the root linked
+/// or redirected to received the headers, cookies, and referer meant for the
+/// root. They belong to its origin alone unless the caller says otherwise.
+#[cfg(feature = "recursive-http")]
+#[tokio::test]
+async fn other_hosts_do_not_get_the_callers_headers() {
+    use gosh_dl::RecursiveOptions;
+    use std::sync::Mutex;
+
+    const SECRETS: [&str; 4] = ["x-api-key", "authorization", "cookie", "referer"];
+    let html = "Content-Type: text/html\r\n";
+    let data = body(200_000, 21);
+
+    // Which secrets each server saw, as "path header".
+    let seen_by_foreign = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_by_origin = Arc::new(Mutex::new(Vec::<String>::new()));
+    let record = |log: &Arc<Mutex<Vec<String>>>, request: &Request| {
+        for name in SECRETS {
+            if request.head.contains(&format!("\r\n{name}:")) {
+                log.lock().unwrap().push(format!("{} {name}", request.path));
+            }
+        }
+    };
+
+    let (log, content) = (Arc::clone(&seen_by_foreign), data.clone());
+    let foreign = serve(move |request, mut sock| {
+        record(&log, &request);
+        let content = content.clone();
+        async move {
+            match request.path.as_str() {
+                "/pub/" => send(&mut sock, "200 OK", html, b"<a href=\"f.bin\">f</a>").await,
+                "/pub/sub/" => send(&mut sock, "200 OK", html, b"<a href=\"s.bin\">s</a>").await,
+                _ => send_file(&request, &mut sock, &content).await,
+            }
+        }
+    })
+    .await;
+    let (log, content) = (Arc::clone(&seen_by_origin), data.clone());
+    let origin = serve(move |request, mut sock| {
+        record(&log, &request);
+        let content = content.clone();
+        async move {
+            let index = format!(
+                "<a href=\"own.bin\">o</a><a href=\"moved.bin\">m</a>\
+                 <a href=\"http://{foreign}/pub/linked.bin\">l</a><a href=\"sub/\">s</a>"
+            );
+            match request.path.as_str() {
+                "/pub/" => send(&mut sock, "200 OK", html, index.as_bytes()).await,
+                "/pub/own.bin" => send_file(&request, &mut sock, &content).await,
+                _ => {
+                    let slash = if request.path == "/pub" { "/" } else { "" };
+                    let location = format!("Location: http://{foreign}{}{slash}\r\n", request.path);
+                    send(&mut sock, "302 Found", &location, b"").await
+                }
+            }
+        }
+    })
+    .await;
+
+    let options = || {
+        DownloadOptions::default()
+            .header("X-Api-Key", "secret")
+            .header("Authorization", "Bearer secret")
+            .cookies(vec!["session=secret".to_string()])
+            .referer("https://intranet.example/secret")
+    };
+    let download = |root: String, recursive: RecursiveOptions| {
+        let data = data.clone();
+        async move {
+            let dir = TempDir::new().unwrap();
+            let engine = DownloadEngine::new(segmented_config(&dir)).await.unwrap();
+            let job = engine
+                .add_http_recursive(&root, options(), recursive)
+                .await
+                .unwrap();
+            for id in &job.child_ids {
+                let state = finished(&engine, *id).await;
+                assert_eq!(state, DownloadState::Completed);
+            }
+            let mut names = Vec::new();
+            for id in &job.child_ids {
+                let status = engine.status(*id).unwrap();
+                let path = status.metadata.save_dir.join(&status.metadata.name);
+                assert!(std::fs::read(path).unwrap() == data, "wrong content");
+                names.push(status.metadata.name);
+            }
+            names.sort();
+            engine.shutdown().await.unwrap();
+            names
+        }
+    };
+    let any_host = RecursiveOptions {
+        same_host_only: false,
+        ..Default::default()
+    };
+
+    // Links and redirects to another host, for pages and files alike.
+    let names = download(format!("http://{origin}/pub/"), any_host.clone()).await;
+    assert_eq!(names, ["linked.bin", "moved.bin", "own.bin", "s.bin"]);
+    assert_eq!(*seen_by_foreign.lock().unwrap(), Vec::<String>::new());
+    for path in ["/pub/", "/pub/sub/", "/pub/own.bin", "/pub/moved.bin"] {
+        for name in SECRETS {
+            let entry = format!("{path} {name}");
+            assert!(
+                seen_by_origin.lock().unwrap().contains(&entry),
+                "the root's own host must still get them: {entry}"
+            );
+        }
+    }
+
+    // A root that moves to another host does not take them along.
+    let names = download(format!("http://{origin}/pub"), any_host.clone()).await;
+    assert_eq!(names, ["f.bin"]);
+    assert_eq!(*seen_by_foreign.lock().unwrap(), Vec::<String>::new());
+
+    // Unless the caller trusts every host the root leads to.
+    let trusting = RecursiveOptions {
+        share_headers_across_hosts: true,
+        ..any_host
+    };
+    download(format!("http://{origin}/pub/"), trusting).await;
+    let seen = seen_by_foreign.lock().unwrap();
+    assert!(seen.contains(&"/pub/linked.bin x-api-key".to_string()));
+    assert!(seen.contains(&"/pub/moved.bin x-api-key".to_string()));
 }

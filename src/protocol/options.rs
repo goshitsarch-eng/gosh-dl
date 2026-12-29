@@ -36,6 +36,7 @@ pub enum FileConflictPolicy {
     Fail = 2,
 }
 
+#[cfg(feature = "http")]
 impl FileConflictPolicy {
     pub(crate) fn from_u8(value: u8) -> Self {
         match value {

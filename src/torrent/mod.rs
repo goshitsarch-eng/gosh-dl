@@ -607,15 +607,16 @@ impl TorrentDownloader {
             (0, 0)
         };
 
-        let mut connections = self.stats.peers_connected.load(Ordering::Relaxed) as u32;
+        let connections = self.stats.peers_connected.load(Ordering::Relaxed) as u32;
 
         // Include active WebSeed connections in the count
         #[cfg(feature = "http")]
-        {
-            if let Some(ref ws) = *self.webseed_manager.read() {
-                connections += ws.active_seed_count() as u32;
-            }
-        }
+        let connections = connections
+            + self
+                .webseed_manager
+                .read()
+                .as_ref()
+                .map_or(0, |seeds| seeds.active_seed_count() as u32);
 
         let progress = DownloadProgress {
             total_size: if total_size > 0 {

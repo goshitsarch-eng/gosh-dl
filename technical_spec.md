@@ -298,6 +298,7 @@ When `recursive-http` is enabled, the boundary also exposes:
 pub struct RecursiveOptions {
     pub max_depth: usize,
     pub same_host_only: bool,
+    pub share_headers_across_hosts: bool,
     pub allowed_prefix: Option<String>,
     pub include_patterns: Vec<String>,
     pub exclude_patterns: Vec<String>,
@@ -1079,6 +1080,14 @@ runs the retransmission timer (RTO with exponential backoff, original packet
 types preserved), and feeds `timestamp_diff` delay samples into the LEDBAT
 controller — so reads and writes never block each other.
 
+**Loss recovery:** a packet is lost once three packets sent after it have been
+acknowledged and it is older than a round trip plus its usual variation (so
+that reordering does not count as loss). That halves the window, once per round
+trip. A timeout means that nothing gets through and reduces the window to one
+packet. Either way lost packets leave the in-flight count and are sent again
+oldest first, before any new data, as the window allows. Eight timeouts without
+any acknowledgment in between end the connection.
+
 Connection IDs follow BEP 29: the initiator receives on `C` (carried by the
 SYN) and sends with `C + 1`; the acceptor mirrors that. Selective ACK is
 supported in both directions, and unknown packet extensions are skipped.
@@ -1424,7 +1433,11 @@ are used for any filesystem operation, including deletion; untrusted peer,
 tracker, LPD, PEX, metadata, web-seed, and uTP input is size-bounded; the
 default `Preferred` encryption policy falls back to plaintext over a new
 connection; and recursive discovery bounds its frontier (1024 pages, 10,000
-files, 120 s per page) and compares origins for `same_host_only`.
+files, 120 s per page) and compares origins for `same_host_only`. Whatever the
+caller supplied for a recursive job (headers, cookies, referer, URL
+credentials) only goes to the origin of the root URL as the caller named it:
+`http::connection::send` strips it from requests to other origins, and a
+redirect to one is continued as a new, stripped request.
 
 ## Paused creation (0.6.3)
 

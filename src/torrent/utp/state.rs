@@ -108,6 +108,16 @@ pub struct PendingPacket {
 
     /// Original packet type — a retransmitted FIN must stay a FIN
     pub packet_type: PacketType,
+
+    /// Our next sequence number when this packet was last sent: packets from
+    /// here on left after it
+    pub sent_before: u16,
+
+    /// How many of those have been acknowledged while this one was not
+    pub acked_after: u32,
+
+    /// Considered lost: no longer in flight, and due to be sent again
+    pub lost: bool,
 }
 
 impl PendingPacket {
@@ -123,12 +133,19 @@ impl PendingPacket {
             retransmits: 0,
             size,
             packet_type: PacketType::Data,
+            sent_before: seq_nr.wrapping_add(1),
+            acked_after: 0,
+            lost: false,
         }
     }
 
-    pub fn mark_retransmit(&mut self) {
+    /// The packet was sent again, with `next_seq_nr` still to be used.
+    pub fn mark_retransmit(&mut self, next_seq_nr: u16) {
         self.last_sent = Instant::now();
         self.retransmits += 1;
+        self.sent_before = next_seq_nr;
+        self.acked_after = 0;
+        self.lost = false;
     }
 }
 

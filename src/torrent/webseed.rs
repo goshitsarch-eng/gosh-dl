@@ -792,6 +792,7 @@ impl WebSeedManager {
     }
 
     /// Number of piece download tasks still running
+    #[cfg(test)]
     pub(crate) fn active_task_count(&self) -> usize {
         let mut tasks = self.tasks.lock();
         tasks.retain(|h| !h.is_finished());

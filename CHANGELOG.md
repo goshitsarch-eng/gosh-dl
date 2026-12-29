@@ -23,8 +23,13 @@ integration test in the first two was confirmed to fail against 0.7.0.
 - Seeding torrents no longer count towards `max_concurrent_downloads`, so more
   torrents can be active at the same time than before.
 - `torrent::TorrentConfig` and `torrent::WebSeedConfig` have a new `http`
-  field, and `DownloadOptions` a new `prefer_server_filename` field. Code that
-  builds these with `..Default::default()` is not affected.
+  field, `DownloadOptions` a new `prefer_server_filename` field, and
+  `RecursiveOptions` a new `share_headers_across_hosts` field. Code that builds
+  these with `..Default::default()` is not affected.
+- Recursive jobs with `same_host_only: false` no longer send your headers,
+  cookies, referer, and URL credentials to other hosts. Set
+  `share_headers_across_hosts` if those hosts need them. An `http://` root that
+  redirects to `https://` counts as another origin; name the `https://` URL.
 - A failed segmented download now reports the underlying error (`DiskFull`,
   `HttpStatus(403)`, ...) instead of always `ConnectionReset` or `Other`.
 - uTP selective ACKs now follow BEP 29, which 0.7.0 and older do not. A uTP
@@ -37,6 +42,9 @@ integration test in the first two was confirmed to fail against 0.7.0.
   all custom headers, such as an API key, which `same_host_only` promises
   never happens. Such redirects are now refused before anything is sent, in
   discovery and in child downloads.
+- With `same_host_only: false`, every host that a recursive root linked or
+  redirected to received the caller's custom headers, `Authorization`, cookies,
+  and referer. They now only go to the origin of the root URL.
 - HTTP(S) trackers and web seeds ignored `HttpConfig::proxy_url` and
   `accept_invalid_certs`. The README claimed trackers used the proxy, so
   announces exposed the address of users who relied on it. Both now use these
@@ -49,6 +57,8 @@ integration test in the first two was confirmed to fail against 0.7.0.
   skipped.
 
 ### Added
+- `RecursiveOptions::share_headers_across_hosts` (off by default), for jobs
+  that need the caller's headers on other hosts.
 - `DownloadEngine::set_speed_limits(id, download, upload)` changes a
   download's own limits while it runs; the change is persisted.
 - `DownloadEngine::queue_position(id)`.
@@ -59,6 +69,12 @@ integration test in the first two was confirmed to fail against 0.7.0.
   and `5xx` responses, up to `max_retry_delay_ms`.
 - SOCKS4 and SOCKS5 proxies. `proxy_url` was documented to accept them, but
   the crate was built without support and every request failed.
+
+### Changed
+- `cargo clippy --all-targets -- -D warnings` passes for every feature
+  combination. Internal code that nothing used is gone, and the hashing,
+  random number, and URL encoding dependencies are only built with the
+  protocols that need them.
 
 ### Fixed
 
@@ -133,9 +149,21 @@ integration test in the first two was confirmed to fail against 0.7.0.
 - A reset for one connection could end a neighboring one, a new connection
   could take over the ID of a live one, and one failed datagram could stop the
   UDP socket for every connection.
-- The retransmission timeout kept doubling over separate losses instead of
-  only consecutive ones. With one in nine packets dropped, a 128 KiB transfer
-  now takes 1.2 s at worst instead of 6 s.
+- Every lost packet cost at least a 500 ms timeout, which also collapsed the
+  window. A packet is now sent again as soon as three later ones have been
+  acknowledged, and the window is halved.
+- A timeout sent everything outstanding again at once. That overflowed the
+  buffer that had dropped it, until the connection was given up. Lost packets
+  now go out oldest first, as the window allows, and progress keeps a
+  connection alive.
+- The timeout grew to many seconds: it kept doubling over separate losses, and
+  counted the time packets waited behind a lost one as round trip time.
+- Only 256 packets were kept and reported behind a missing one, although the
+  advertised window admits about 750. The rest was dropped.
+- Together: over a simulated link with a 40 ms round trip, 0.7.0 did not finish
+  a 2 MiB transfer within 40 s; it now takes about 0.7 s. With
+  one in nine packets dropped, a 128 KiB transfer took 2.8 s on average and
+  24 s at worst; now 0.5 s and 0.7 s.
 - The 30-second limit on a stalled write never expired.
 - Writing after `shutdown()` reported success for data that was never
   delivered. It is an error now.

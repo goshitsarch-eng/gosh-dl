@@ -461,7 +461,9 @@ impl TrackerClient {
                 }
 
                 let peers = data
-                    .chunks_exact(6)
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
                     .take(MAX_PEERS_PER_RESPONSE)
                     .map(|chunk| {
                         let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
@@ -551,7 +553,9 @@ impl TrackerClient {
                 }
 
                 let peers = data
-                    .chunks_exact(18)
+                    .as_chunks::<18>()
+                    .0
+                    .iter()
                     .take(MAX_PEERS_PER_RESPONSE)
                     .map(|chunk| {
                         let mut octets = [0u8; 16];
@@ -871,7 +875,9 @@ impl TrackerClient {
         // Parse peers (6 bytes each: 4 IP + 2 port)
         let peers_data = &response[20..len];
         let peers = peers_data
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .take(MAX_PEERS_PER_RESPONSE)
             .map(|chunk| {
                 let ip = format!("{}.{}.{}.{}", chunk[0], chunk[1], chunk[2], chunk[3]);
@@ -1038,7 +1044,9 @@ impl TrackerClient {
                     ));
                 }
 
-                data.chunks_exact(6)
+                data.as_chunks::<6>()
+                    .0
+                    .iter()
                     .take(MAX_PEERS_PER_RESPONSE)
                     .map(|c| PeerAddr {
                         ip: format!("{}.{}.{}.{}", c[0], c[1], c[2], c[3]),
@@ -1270,7 +1278,7 @@ impl TrackerClient {
         let results = &response[8..len];
         let mut files = Vec::new();
 
-        for (i, chunk) in results.chunks_exact(12).enumerate() {
+        for (i, chunk) in results.as_chunks::<12>().0.iter().enumerate() {
             if i >= info_hashes.len() {
                 break;
             }

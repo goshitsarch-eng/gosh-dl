@@ -157,6 +157,7 @@ Keeping recursion in separate methods makes compatibility straightforward:
 pub struct RecursiveOptions {
     pub max_depth: usize,
     pub same_host_only: bool,
+    pub share_headers_across_hosts: bool,
     pub allowed_prefix: Option<String>,
     pub include_patterns: Vec<String>,
     pub exclude_patterns: Vec<String>,

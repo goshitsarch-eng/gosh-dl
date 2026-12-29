@@ -453,48 +453,6 @@ impl MetadataFetcher {
     }
 }
 
-/// Build extension handshake advertising ut_metadata support.
-pub fn build_metadata_extension_handshake(
-    metadata_size: Option<usize>,
-) -> std::collections::BTreeMap<Vec<u8>, BencodeValue> {
-    let mut m = std::collections::BTreeMap::new();
-    m.insert(
-        b"ut_metadata".to_vec(),
-        BencodeValue::Integer(OUR_METADATA_EXTENSION_ID as i64),
-    );
-
-    let mut result = std::collections::BTreeMap::new();
-    result.insert(b"m".to_vec(), BencodeValue::Dict(m));
-
-    if let Some(size) = metadata_size {
-        result.insert(
-            b"metadata_size".to_vec(),
-            BencodeValue::Integer(size as i64),
-        );
-    }
-
-    result
-}
-
-/// Parse metadata_size from extension handshake.
-pub fn parse_metadata_size(handshake_data: &[u8]) -> Option<usize> {
-    let value = BencodeValue::parse_exact(handshake_data).ok()?;
-    let dict = value.as_dict()?;
-    dict.get(b"metadata_size".as_slice())
-        .and_then(|v| v.as_uint())
-        .map(|v| v as usize)
-}
-
-/// Parse ut_metadata extension ID from handshake.
-pub fn parse_metadata_extension_id(handshake_data: &[u8]) -> Option<u8> {
-    let value = BencodeValue::parse_exact(handshake_data).ok()?;
-    let dict = value.as_dict()?;
-    let m = dict.get(b"m".as_slice())?.as_dict()?;
-    m.get(b"ut_metadata".as_slice())
-        .and_then(|v| v.as_uint())
-        .map(|v| v as u8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,20 +608,6 @@ mod tests {
         let complete = fetcher.process_message(msg).await.unwrap();
         assert!(!complete);
         assert!(!fetcher.is_complete().await);
-    }
-
-    #[test]
-    fn test_parse_metadata_extension_id() {
-        let handshake = b"d1:md11:ut_metadatai2eee";
-        let id = parse_metadata_extension_id(handshake);
-        assert_eq!(id, Some(2));
-    }
-
-    #[test]
-    fn test_parse_metadata_size() {
-        let handshake = b"d13:metadata_sizei12345ee";
-        let size = parse_metadata_size(handshake);
-        assert_eq!(size, Some(12345));
     }
 
     /// Original failure: the fetched info dict was parsed and re-encoded to

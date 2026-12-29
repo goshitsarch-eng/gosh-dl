@@ -430,8 +430,10 @@ Current scope:
   against `<base href>` if the page has one
 - same-origin (scheme, host, and port) only by default, so headers and cookies
   given for the root are never replayed elsewhere; a redirect that leaves the
-  scope is refused, not followed. With `same_host_only: false` they are sent to
-  every linked host
+  scope is refused, not followed. With `same_host_only: false`, other hosts are
+  crawled and downloaded from without the headers, cookies, referer, and URL
+  credentials you supplied; set `share_headers_across_hosts` if they need them
+  and you trust every host the root links to
 - constrained to the root path prefix by default; a root that redirects to its
   slash-terminated form (`/pub` to `/pub/`) is treated as that directory
 - patterns are matched against the remote path below the root; an exclude

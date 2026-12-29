@@ -5,10 +5,6 @@
 
 // Re-export all types from protocol module for backward compatibility
 pub use crate::protocol::{
-    // Scheduler types
-    BandwidthLimits,
-    // Checksum types
-    ChecksumAlgorithm,
     // Events
     DownloadEvent,
     // Core types
@@ -18,16 +14,13 @@ pub use crate::protocol::{
     DownloadMetadata,
     // Options
     DownloadOptions,
-    DownloadPriority,
     DownloadProgress,
     DownloadState,
     DownloadStatus,
-    ExpectedChecksum,
     FileConflictPolicy,
     GlobalStats,
     // Torrent types
     PeerInfo,
-    ScheduleRule,
     TorrentFile,
     TorrentInfo,
     TorrentStatusInfo,

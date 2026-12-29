@@ -33,6 +33,7 @@ use std::collections::HashMap;
 #[cfg(all(feature = "http", feature = "recursive-http"))]
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
+#[cfg(any(feature = "http", feature = "torrent"))]
 use std::time::Duration;
 use tokio::sync::broadcast;
 #[cfg(feature = "http")]
@@ -1180,7 +1181,7 @@ impl DownloadEngine {
         let manifest = self
             .discover_http_recursive(root_url, &options, &recursive)
             .await?;
-        self.enqueue_recursive_manifest(manifest, options, &recursive)
+        self.enqueue_recursive_manifest(manifest, root_url, options, &recursive)
             .await
     }
 
@@ -1188,10 +1189,14 @@ impl DownloadEngine {
     async fn enqueue_recursive_manifest(
         &self,
         manifest: crate::types::RecursiveManifest,
+        named_root: &str,
         options: DownloadOptions,
         recursive: &crate::types::RecursiveOptions,
     ) -> Result<crate::types::RecursiveJob> {
-        let redirect_scope = crawl::RedirectScope::new(&manifest.root_url, recursive)?;
+        let named_root = Url::parse(named_root)
+            .map_err(|e| EngineError::invalid_input("root_url", format!("Invalid URL: {}", e)))?;
+        let redirect_scope =
+            crawl::RedirectScope::new(&manifest.root_url, recursive)?.named(named_root);
         let recursive_group_id = if recursive.fail_fast && !manifest.entries.is_empty() {
             let group_id = Uuid::new_v4();
             self.recursive_groups.write().insert(
@@ -2994,6 +2999,7 @@ impl DownloadEngine {
         let mut cached_torrent_data: Option<Vec<u8>> = None;
         #[cfg(feature = "http")]
         let mut partial_path: Option<std::path::PathBuf> = None;
+        #[cfg_attr(not(feature = "recursive-http"), allow(unused_variables))]
         let (handle, save_path, recursive_group_id, pending_http) = {
             let mut downloads = self.downloads.write();
             let download = downloads
@@ -3494,26 +3500,17 @@ impl DownloadEngine {
     /// a live handle. Size-only HTTP checks do not detect same-size corruption.
     /// Use [`repair`](Self::repair) to act on a failed verification.
     pub async fn verify(&self, id: DownloadId) -> Result<VerifyReport> {
-        let (kind, state, path, checksum, total_size) = {
-            let downloads = self.downloads.read();
-            let download = downloads
-                .get(&id)
-                .ok_or_else(|| EngineError::NotFound(id.to_string()))?;
-            (
-                download.status.kind,
-                download.status.state.clone(),
-                download.status.metadata.save_dir.join(
-                    download
-                        .status
-                        .metadata
-                        .filename
-                        .as_deref()
-                        .unwrap_or(&download.status.metadata.name),
-                ),
-                download.status.metadata.checksum.clone(),
-                download.status.progress.total_size,
-            )
-        };
+        let DownloadStatus {
+            kind,
+            state,
+            #[cfg(feature = "http")]
+            metadata,
+            #[cfg(feature = "http")]
+            progress,
+            ..
+        } = self
+            .status(id)
+            .ok_or_else(|| EngineError::NotFound(id.to_string()))?;
 
         if matches!(
             state,
@@ -3537,6 +3534,10 @@ impl DownloadEngine {
                         detail: "download has not completed".to_string(),
                     });
                 }
+                let total_size = progress.total_size;
+                let path = metadata
+                    .save_dir
+                    .join(metadata.filename.as_deref().unwrap_or(&metadata.name));
                 if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
                     return Ok(VerifyReport {
                         valid: false,
@@ -3544,7 +3545,7 @@ impl DownloadEngine {
                         detail: format!("file missing: {}", path.display()),
                     });
                 }
-                match checksum {
+                match metadata.checksum {
                     Some(expected) => {
                         let valid = crate::http::verify_checksum(&path, &expected).await?;
                         Ok(VerifyReport {
@@ -3692,6 +3693,11 @@ impl DownloadEngine {
     /// removed, so a reader consuming a broken download sees a short read
     /// rather than hanging. Compare bytes read against
     /// [`DownloadReader::total_size`] to distinguish the two.
+    // Without either protocol there is nothing to read.
+    #[cfg_attr(
+        not(any(feature = "http", feature = "torrent")),
+        allow(unused_variables, unused_mut, clippy::never_loop)
+    )]
     pub fn open_reader(&self, id: DownloadId, offset: u64) -> Result<DownloadReader> {
         let engine = self.arc()?;
         let total_size = {
@@ -3702,11 +3708,15 @@ impl DownloadEngine {
             download.status.progress.total_size
         };
 
+        #[cfg(any(feature = "http", feature = "torrent"))]
         const CHUNK: u64 = 64 * 1024;
         let (reader_half, mut writer_half) = tokio::io::duplex(256 * 1024);
 
         let task = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+            #[cfg(any(feature = "http", feature = "torrent"))]
+            use tokio::io::AsyncWriteExt;
+            #[cfg(feature = "http")]
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
             let mut pos = offset;
             #[cfg(feature = "torrent")]
@@ -3729,6 +3739,7 @@ impl DownloadEngine {
                     },
                     #[cfg(feature = "torrent")]
                     LoadTorrent,
+                    #[cfg(feature = "torrent")]
                     Wait,
                     Finished,
                 }
@@ -3740,11 +3751,12 @@ impl DownloadEngine {
                     };
                     match &download.status.state {
                         DownloadState::Error { .. } => Source::Finished,
-                        s => {
-                            let completed = matches!(s, DownloadState::Completed);
+                        _ => {
                             match download.status.kind {
                                 #[cfg(feature = "http")]
                                 DownloadKind::Http => {
+                                    let completed =
+                                        download.status.state == DownloadState::Completed;
                                     // Prefer the live segmented handle for the
                                     // contiguous prefix; fall back to linear
                                     // progress (single-connection) or the
@@ -3850,6 +3862,7 @@ impl DownloadEngine {
                         }
                         Err(_) => break 'pump,
                     },
+                    #[cfg(feature = "torrent")]
                     Source::Wait => {
                         tokio::time::sleep(Duration::from_millis(150)).await;
                         continue 'pump;
@@ -4488,6 +4501,7 @@ mod tests {
         let err = engine
             .enqueue_recursive_manifest(
                 manifest,
+                "https://example.com/pub/",
                 DownloadOptions::default(),
                 &crate::types::RecursiveOptions {
                     fail_fast: true,

@@ -41,20 +41,24 @@ use super::packet::{
 };
 use super::state::{ConnectionState, ConnectionStats, PendingPacket};
 
-/// Maximum number of retransmissions before giving up
-const MAX_RETRANSMITS: u32 = 8;
+/// Maximum number of timeouts in a row before giving up
+const MAX_TIMEOUTS: u32 = 8;
 
 /// Receive buffer size
 const RECV_BUFFER_SIZE: usize = 1024 * 1024; // 1MB
 
 /// Maximum out-of-order packets to buffer
-const MAX_OOO_PACKETS: usize = 256;
+const MAX_OOO_PACKETS: usize = 1024;
 
 /// Driver tick interval (retransmit checks, delayed ACKs)
 const DRIVER_TICK: Duration = Duration::from_millis(50);
 
 /// Overall inactivity timeout for a blocked write
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A packet is lost once this many packets sent after it have been
+/// acknowledged (BEP 29); fewer may be mere reordering
+const LOSS_THRESHOLD: u32 = 3;
 
 /// How long a dropped socket keeps retransmitting what the peer has not
 /// acknowledged yet
@@ -125,6 +129,17 @@ pub struct UtpSocketInner {
 
     /// Congestion controller
     pub congestion: LedbatController,
+
+    /// Last sequence number in use when the window was last halved for a
+    /// loss. Losses up to here belong to that same event.
+    recovery_end: u16,
+
+    /// Lost packets to send again, oldest first. Entries acknowledged after
+    /// all are skipped.
+    resend_queue: VecDeque<u16>,
+
+    /// Timeouts since the peer last acknowledged something new
+    timeouts_in_a_row: u32,
 
     /// Packets awaiting acknowledgment
     pub pending_packets: BTreeMap<u16, PendingPacket>,
@@ -241,6 +256,9 @@ impl UtpSocketInner {
             last_ack_sent: ack_nr,
             last_window_sent: config.recv_window,
             congestion,
+            recovery_end: seq_nr.wrapping_sub(1),
+            resend_queue: VecDeque::new(),
+            timeouts_in_a_row: 0,
             pending_packets: BTreeMap::new(),
             ooo_packets: BTreeMap::new(),
             recv_buffer: VecDeque::with_capacity(RECV_BUFFER_SIZE),
@@ -360,6 +378,8 @@ impl UtpSocketInner {
                     pkt.selective_ack.as_ref(),
                     pkt.timestamp_diff_us,
                 );
+                let found = self.detect_losses();
+                self.resend_lost(found).await?;
 
                 // Process data
                 let is_data = pkt.is_data();
@@ -441,6 +461,8 @@ impl UtpSocketInner {
                     pkt.selective_ack.as_ref(),
                     pkt.timestamp_diff_us,
                 );
+                let found = self.detect_losses();
+                self.resend_lost(found).await?;
                 if pkt.is_data() || pkt.is_fin() {
                     // Retransmitted because our ACK was lost
                     let ack = self.build_packet(PacketType::State, Vec::new());
@@ -468,32 +490,161 @@ impl UtpSocketInner {
             .filter(|&seq| seq_before_eq(seq, ack_nr))
             .collect();
 
+        // If a packet had to be sent again, the others were held up behind
+        // it, and that wait is not the path's round trip time.
+        let sample_rtt = to_remove
+            .iter()
+            .all(|seq| self.pending_packets[seq].retransmits == 0);
         for seq in to_remove {
-            if let Some(pkt) = self.pending_packets.remove(&seq) {
-                let rtt = pkt.first_sent.elapsed().as_micros() as u32;
-                // Only un-retransmitted packets give clean RTT samples
-                // (Karn's algorithm).
-                let rtt = if pkt.retransmits == 0 {
-                    Some(rtt)
-                } else {
-                    None
-                };
-                self.congestion.on_ack(pkt.size, delay_us, rtt);
-            }
+            self.packet_acked(seq, delay_us, sample_rtt);
+        }
+        // Keeps the distance to new packets small enough to compare them.
+        if seq_after(ack_nr, self.recovery_end) {
+            self.recovery_end = ack_nr;
         }
 
         // Process selective ACKs
-        if let Some(sack) = sack {
-            // SACK bitmap starts at ack_nr + 2
-            for i in 0..sack.bitmask.len() * 8 {
-                if sack.is_acked(i as u16) {
-                    let seq = ack_nr.wrapping_add(2).wrapping_add(i as u16);
-                    if let Some(pkt) = self.pending_packets.remove(&seq) {
-                        self.congestion.on_ack(pkt.size, delay_us, None);
-                    }
+        let Some(sack) = sack else { return };
+        let mut newly_acked = Vec::new(); // in sending order
+                                          // SACK bitmap starts at ack_nr + 2
+        for i in 0..sack.bitmask.len() * 8 {
+            if sack.is_acked(i as u16) {
+                let seq = ack_nr.wrapping_add(2).wrapping_add(i as u16);
+                if self.packet_acked(seq, delay_us, true) {
+                    newly_acked.push(seq);
                 }
             }
         }
+        if !newly_acked.is_empty() {
+            for pending in self.pending_packets.values_mut() {
+                let earlier =
+                    newly_acked.partition_point(|&seq| seq_after(pending.sent_before, seq));
+                pending.acked_after += (newly_acked.len() - earlier) as u32;
+            }
+        }
+    }
+
+    /// The peer has packet `seq`. `sample_rtt` tells whether the time that
+    /// took says something about the path. Returns `false` if it is no news.
+    fn packet_acked(&mut self, seq: u16, delay_us: u32, sample_rtt: bool) -> bool {
+        let Some(pkt) = self.pending_packets.remove(&seq) else {
+            return false;
+        };
+        // Only un-retransmitted packets give clean RTT samples (Karn's
+        // algorithm).
+        let rtt = (sample_rtt && pkt.retransmits == 0)
+            .then(|| pkt.first_sent.elapsed().as_micros() as u32);
+        if pkt.lost {
+            // It was in flight all along
+            self.congestion.on_send(pkt.size);
+        }
+        self.congestion.on_ack(pkt.size, delay_us, rtt);
+        self.timeouts_in_a_row = 0;
+        true
+    }
+
+    /// Find the packets that acknowledgments of later ones show to be lost,
+    /// instead of waiting for them to time out. Returns whether there are any.
+    fn detect_losses(&mut self) -> bool {
+        let min_age = self.congestion.reordering_timeout();
+        let lost: Vec<u16> = self
+            .pending_packets
+            .values()
+            .filter(|pkt| {
+                !pkt.lost && pkt.acked_after >= LOSS_THRESHOLD && pkt.last_sent.elapsed() >= min_age
+            })
+            .map(|pkt| pkt.seq_nr)
+            .collect();
+        if lost.is_empty() {
+            return false;
+        }
+
+        // Losses from one window are one sign of congestion.
+        if lost.iter().any(|&seq| {
+            let sent_last = self.pending_packets[&seq].sent_before.wrapping_sub(1);
+            seq_after(sent_last, self.recovery_end)
+        }) {
+            self.congestion.on_packet_lost();
+            self.recovery_end = self.seq_nr.wrapping_sub(1);
+        }
+        self.mark_lost(lost);
+        true
+    }
+
+    /// Take packets out of flight and queue them for sending again.
+    fn mark_lost(&mut self, lost: Vec<u16>) {
+        for seq in lost {
+            if let Some(pkt) = self.pending_packets.get_mut(&seq) {
+                pkt.lost = true;
+                self.congestion.on_left_flight(pkt.size);
+                self.stats.packets_lost += 1;
+                self.resend_queue.push_back(seq);
+            }
+        }
+        let next = self.seq_nr;
+        self.resend_queue
+            .make_contiguous()
+            .sort_by_key(|seq| seq.wrapping_sub(next));
+    }
+
+    /// Whether the congestion window and the peer's receive window have room
+    /// for a packet of `size` bytes.
+    fn may_send(&self, size: u32) -> bool {
+        // The whole packet has to fit the peer's window, or it is dropped on
+        // arrival. With nothing in flight one packet goes out regardless, as
+        // a probe: the update that reopens a closed window can get lost.
+        let in_flight = self.congestion.bytes_in_flight();
+        self.congestion.can_send()
+            && (in_flight == 0 || in_flight.saturating_add(size) <= self.remote_window)
+    }
+
+    /// Send lost packets again as far as the windows allow, but at least one
+    /// if `now`. Sending all of them at once would overflow the buffer that
+    /// dropped them once more.
+    async fn resend_lost(&mut self, mut now: bool) -> io::Result<()> {
+        while let Some(&seq) = self.resend_queue.front() {
+            match self.pending_packets.get(&seq) {
+                Some(pkt) if pkt.lost => {
+                    if !now && !self.may_send(pkt.size) {
+                        break;
+                    }
+                    now = false;
+                    self.resend_queue.pop_front();
+                    self.resend(seq).await?;
+                }
+                _ => {
+                    self.resend_queue.pop_front();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Send a lost packet again.
+    async fn resend(&mut self, seq: u16) -> io::Result<()> {
+        let next_seq_nr = self.seq_nr;
+        let Some(pending) = self.pending_packets.get_mut(&seq) else {
+            return Ok(());
+        };
+        // Recorded first: if the caller is cancelled while the channel is
+        // full, the packet times out and is sent later.
+        pending.mark_retransmit(next_seq_nr);
+        self.congestion.on_send(pending.size);
+        self.stats.retransmits += 1;
+
+        // Rebuild the packet as its ORIGINAL type (a retransmitted FIN
+        // must stay a FIN, a SYN a SYN) with fresh timestamps/ack.
+        let conn_id = if pending.packet_type == PacketType::Syn {
+            self.recv_conn_id
+        } else {
+            self.send_conn_id
+        };
+        let mut pkt = Packet::new(pending.packet_type, conn_id, seq, self.ack_nr)
+            .with_timestamps(timestamp_us(), self.reply_micro);
+        pkt.payload = pending.payload.clone();
+        let pkt = pkt.with_window(self.available_recv_window());
+
+        self.send_packet_direct(pkt).await
     }
 
     /// Bytes currently held for the reader: ordered data plus buffered
@@ -568,18 +719,17 @@ impl UtpSocketInner {
             ));
         }
 
+        // The peer can use nothing new before it has what was lost.
+        self.resend_lost(false).await?;
+        if !self.resend_queue.is_empty() {
+            return Ok(0);
+        }
+
         let mut sent = 0;
 
-        while sent < data.len() && self.congestion.can_send() {
+        while sent < data.len() {
             let end = (sent + MAX_PAYLOAD_SIZE).min(data.len());
-
-            // The whole packet has to fit the peer's receive window, or it is
-            // dropped on arrival. With nothing in flight one packet goes out
-            // regardless, as a probe: the update that reopens a closed window
-            // can get lost.
-            let in_flight = self.congestion.bytes_in_flight();
-            let packet_size = (HEADER_SIZE + end - sent) as u32;
-            if in_flight > 0 && in_flight.saturating_add(packet_size) > self.remote_window {
+            if !self.may_send((HEADER_SIZE + end - sent) as u32) {
                 break;
             }
             let chunk = data[sent..end].to_vec();
@@ -643,7 +793,7 @@ impl UtpSocketInner {
             let mut sack = SelectiveAck::default();
             for &seq in self.ooo_packets.keys() {
                 let offset = seq.wrapping_sub(self.ack_nr).wrapping_sub(2);
-                if offset < 256 {
+                if usize::from(offset) < MAX_OOO_PACKETS {
                     sack.set_acked(offset);
                 }
             }
@@ -697,69 +847,37 @@ impl UtpSocketInner {
         Ok(())
     }
 
-    /// Check and perform retransmissions
+    /// Check for timeouts and perform retransmissions
     pub async fn check_retransmits(&mut self) -> io::Result<()> {
         let rto = self.congestion.rto();
-        let now = Instant::now();
-
-        let to_retransmit: Vec<u16> = self
+        let timed_out: Vec<u16> = self
             .pending_packets
-            .iter()
-            .filter(|(_, p)| now.duration_since(p.last_sent) > rto)
-            .map(|(seq, _)| *seq)
+            .values()
+            .filter(|pkt| !pkt.lost && pkt.last_sent.elapsed() > rto)
+            .map(|pkt| pkt.seq_nr)
             .collect();
 
-        let had_timeouts = !to_retransmit.is_empty();
-
-        for seq in to_retransmit {
-            let (packet_type, pkt_seq_nr, payload, max_exceeded) = {
-                let pending = match self.pending_packets.get(&seq) {
-                    Some(p) => p,
-                    None => continue,
-                };
-                (
-                    pending.packet_type,
-                    pending.seq_nr,
-                    pending.payload.clone(),
-                    pending.retransmits >= MAX_RETRANSMITS,
-                )
-            };
-
-            if max_exceeded {
-                self.state = ConnectionState::TimedOut;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Max retransmits exceeded",
-                ));
-            }
-
-            // Rebuild the packet as its ORIGINAL type (a retransmitted FIN
-            // must stay a FIN, a SYN a SYN) with fresh timestamps/ack.
-            let conn_id = if packet_type == PacketType::Syn {
-                self.recv_conn_id
-            } else {
-                self.send_conn_id
-            };
-            let recv_window = self.available_recv_window();
-            let mut pkt = Packet::new(packet_type, conn_id, pkt_seq_nr, self.ack_nr)
-                .with_timestamps(timestamp_us(), self.reply_micro)
-                .with_window(recv_window);
-            pkt.payload = payload;
-
-            self.send_packet_direct(pkt).await?;
-
-            if let Some(pending) = self.pending_packets.get_mut(&seq) {
-                pending.mark_retransmit();
-            }
-            self.stats.retransmits += 1;
+        if timed_out.is_empty() {
+            let found = self.detect_losses();
+            return self.resend_lost(found).await;
         }
 
-        if had_timeouts {
-            // One backoff per timer pass, not per packet
-            self.congestion.on_timeout();
+        if self.timeouts_in_a_row >= MAX_TIMEOUTS {
+            self.state = ConnectionState::TimedOut;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Max retransmits exceeded",
+            ));
         }
+        self.timeouts_in_a_row += 1;
+        self.stats.timeouts += 1;
 
-        Ok(())
+        // One backoff per timer pass, not per packet. The window is down to
+        // one packet; acknowledgments open it for the others.
+        self.mark_lost(timed_out);
+        self.congestion.on_timeout();
+        self.recovery_end = self.seq_nr.wrapping_sub(1);
+        self.resend_lost(true).await
     }
 
     /// Send an ACK if new data has arrived since the last one, or if the
@@ -1589,6 +1707,299 @@ mod tests {
         sock.remote_window = 2_000;
         let sent = sock.send_data(&[0; 5_000]).await.unwrap();
         assert_eq!(sent, MAX_PAYLOAD_SIZE, "second packet overruns the window");
+    }
+
+    /// A STATE packet acknowledging everything up to `ack_nr` and, selectively,
+    /// the packets in `sacked`.
+    fn selective_ack(ack_nr: u16, sacked: std::ops::RangeInclusive<u16>) -> Packet {
+        let mut pkt = Packet::state(101, 2, ack_nr);
+        pkt.wnd_size = 1 << 20;
+        let mut sack = SelectiveAck::default();
+        for seq in sacked {
+            sack.set_acked(seq - ack_nr - 2);
+        }
+        pkt.selective_ack = Some(sack);
+        pkt
+    }
+
+    /// Make `seq_nr` the first one used, instead of a random one.
+    fn start_at(sock: &mut UtpSocketInner, seq_nr: u16) {
+        sock.seq_nr = seq_nr;
+        sock.recovery_end = seq_nr.wrapping_sub(1);
+    }
+
+    /// Let a second pass for everything in flight.
+    fn age_packets(sock: &mut UtpSocketInner) {
+        for pending in sock.pending_packets.values_mut() {
+            pending.last_sent -= Duration::from_secs(1);
+        }
+    }
+
+    /// Sequence numbers of the data packets sent since the last call.
+    fn sent_data(rx: &mut Sent) -> Vec<u16> {
+        sent_packets(rx)
+            .iter()
+            .filter(|pkt| pkt.is_data())
+            .map(|pkt| pkt.seq_nr)
+            .collect()
+    }
+
+    /// BEP 29: a packet is lost once three later ones have been acknowledged.
+    /// It must be sent again right away, not after the retransmission timeout,
+    /// and the window is halved rather than collapsed.
+    #[tokio::test]
+    async fn test_lost_packet_is_resent_without_timeout() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        let first = 1_000;
+        start_at(&mut sock, first);
+        for _ in 0..8 {
+            sock.send_data(b"x").await.unwrap();
+        }
+        sent_data(&mut rx);
+        sock.congestion.set_cwnd(100_000);
+        age_packets(&mut sock);
+
+        // `first` is missing; two packets behind it could be reordering.
+        sock.process_packet(selective_ack(first - 1, first + 1..=first + 2))
+            .await
+            .unwrap();
+        assert!(sent_data(&mut rx).is_empty());
+
+        sock.process_packet(selective_ack(first - 1, first + 1..=first + 3))
+            .await
+            .unwrap();
+        assert_eq!(sent_data(&mut rx), [first]);
+        let halved = sock.congestion.cwnd();
+        assert!((50_000..60_000).contains(&halved), "window is {halved}");
+
+        // More of the same news changes nothing...
+        sock.process_packet(selective_ack(first - 1, first + 1..=first + 7))
+            .await
+            .unwrap();
+        assert!(sent_data(&mut rx).is_empty());
+
+        // ...but three packets sent after the resend show that it got lost
+        // as well. That is a new loss event.
+        for _ in 0..3 {
+            sock.send_data(b"y").await.unwrap();
+        }
+        assert_eq!(sent_data(&mut rx).len(), 3);
+        age_packets(&mut sock);
+        sock.process_packet(selective_ack(first - 1, first + 1..=first + 10))
+            .await
+            .unwrap();
+        assert_eq!(sent_data(&mut rx), [first]);
+    }
+
+    /// A packet overtaken by later ones is not lost. Taking it for lost would
+    /// halve the window every round trip on a path with jitter.
+    #[tokio::test]
+    async fn test_reordering_is_not_loss() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        start_at(&mut sock, 1_000);
+        for _ in 0..30 {
+            sock.congestion.on_ack(0, 0, Some(200_000)); // steady RTT of 200 ms
+        }
+        for _ in 0..8 {
+            sock.send_data(b"x").await.unwrap();
+        }
+        sent_data(&mut rx);
+        sock.congestion.set_cwnd(100_000);
+        for pending in sock.pending_packets.values_mut() {
+            pending.first_sent -= Duration::from_millis(200);
+            pending.last_sent = pending.first_sent;
+        }
+
+        sock.process_packet(selective_ack(999, 1_001..=1_006))
+            .await
+            .unwrap();
+        sock.check_retransmits().await.unwrap();
+        assert!(sent_data(&mut rx).is_empty());
+        assert!(sock.congestion.cwnd() >= 100_000);
+
+        // With no further acknowledgment, the timer notices that the packet
+        // is overdue (well before the retransmission timeout).
+        for pending in sock.pending_packets.values_mut() {
+            pending.last_sent -= sock.congestion.reordering_timeout();
+        }
+        sock.check_retransmits().await.unwrap();
+        assert_eq!(sent_data(&mut rx), [1_000]);
+    }
+
+    /// A timeout used to send everything outstanding at once, which overflowed
+    /// the buffer that had dropped it, until the connection was given up.
+    #[tokio::test]
+    async fn test_timeout_resends_within_the_window() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        start_at(&mut sock, 1_000);
+        sock.congestion.set_cwnd(100_000);
+        let sent = sock.send_data(&[7; 40 * MAX_PAYLOAD_SIZE]).await.unwrap();
+        assert_eq!(sent, 40 * MAX_PAYLOAD_SIZE);
+        sent_data(&mut rx);
+
+        for pending in sock.pending_packets.values_mut() {
+            pending.last_sent -= Duration::from_secs(10);
+        }
+        sock.check_retransmits().await.unwrap();
+        assert_eq!(sent_data(&mut rx), [1_000]);
+        assert_eq!(sock.send_data(b"new").await.unwrap(), 0, "lost data first");
+
+        // Acknowledgments open the window for the rest, oldest first.
+        let mut resent = vec![1_000];
+        while resent.len() < 40 {
+            let acked = *resent.last().unwrap();
+            let mut ack = Packet::state(101, 2, acked);
+            ack.wnd_size = 1 << 20;
+            sock.process_packet(ack).await.unwrap();
+            let burst = sent_data(&mut rx);
+            assert!(!burst.is_empty(), "recovery stopped after {acked}");
+            assert!(burst.len() < 30, "burst of {}", burst.len());
+            resent.extend(burst);
+        }
+        assert_eq!(resent, (1_000..1_040).collect::<Vec<u16>>());
+        assert_eq!(sock.send_data(b"new").await.unwrap(), 3);
+    }
+
+    /// Packets held up behind a lost one are acknowledged together with it.
+    /// They waited for the resend; that is not the path's round trip time.
+    #[tokio::test]
+    async fn test_waiting_for_a_resend_is_not_round_trip_time() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        start_at(&mut sock, 1_000);
+        for _ in 0..30 {
+            sock.congestion.on_ack(0, 0, Some(40_000));
+        }
+        let rto = sock.congestion.rto();
+        for _ in 0..5 {
+            sock.send_data(b"x").await.unwrap();
+        }
+        for pending in sock.pending_packets.values_mut() {
+            pending.first_sent -= Duration::from_secs(5);
+        }
+        sock.pending_packets.get_mut(&1_000).unwrap().retransmits = 1;
+
+        sock.process_packet(Packet::state(101, 2, 1_004))
+            .await
+            .unwrap();
+        assert!(sock.pending_packets.is_empty());
+        assert_eq!(sock.congestion.rto(), rto);
+        sent_data(&mut rx);
+    }
+
+    /// One missing packet must not cost the rest of a full window: whatever
+    /// the advertised window admits is kept, and reported to the peer.
+    #[tokio::test]
+    async fn test_full_window_behind_a_gap_is_kept_and_reported() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        let count = (sock.recv_window as usize / MAX_PAYLOAD_SIZE) as u16 - 1;
+        assert!(count > 700);
+        for i in 1..=count {
+            let data = vec![i as u8; MAX_PAYLOAD_SIZE];
+            sock.process_packet(Packet::data(101, 2 + i, 0, data))
+                .await
+                .unwrap();
+            let ack = sent_packets(&mut rx).pop().unwrap();
+            // The first bit stands for the packet after the missing one.
+            assert!(
+                ack.selective_ack.unwrap().is_acked(i - 1),
+                "packet {i} of {count} was not reported"
+            );
+        }
+        sock.process_packet(Packet::data(101, 2, 0, vec![0; MAX_PAYLOAD_SIZE]))
+            .await
+            .unwrap();
+        assert_eq!(sock.ack_nr, 2 + count);
+        assert_eq!(
+            sock.available_data(),
+            (usize::from(count) + 1) * MAX_PAYLOAD_SIZE
+        );
+    }
+
+    /// Only timeouts without any progress in between mean that the peer is
+    /// gone.
+    #[tokio::test]
+    async fn test_progress_keeps_a_lossy_connection_alive() {
+        async fn time_out(sock: &mut UtpSocketInner) -> io::Result<()> {
+            for pending in sock.pending_packets.values_mut() {
+                pending.last_sent -= Duration::from_secs(100);
+            }
+            sock.check_retransmits().await
+        }
+
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        start_at(&mut sock, 1_000);
+        for _ in 0..3 {
+            sock.send_data(b"x").await.unwrap();
+        }
+        for _ in 0..MAX_TIMEOUTS {
+            time_out(&mut sock).await.unwrap();
+        }
+        sock.process_packet(selective_ack(999, 1_001..=1_001))
+            .await
+            .unwrap();
+        for _ in 0..MAX_TIMEOUTS {
+            time_out(&mut sock).await.unwrap();
+        }
+        assert!(time_out(&mut sock).await.is_err());
+        assert_eq!(sock.state, ConnectionState::TimedOut);
+        sent_data(&mut rx);
+    }
+
+    /// Several packets lost from one window are one sign of congestion.
+    #[tokio::test]
+    async fn test_window_is_halved_once_per_round_trip() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        let first = 1_000;
+        start_at(&mut sock, first);
+        for _ in 0..10 {
+            sock.send_data(b"x").await.unwrap();
+        }
+        sent_data(&mut rx);
+        sock.congestion.set_cwnd(100_000);
+        age_packets(&mut sock);
+
+        // `first` and `first + 4` are missing.
+        sock.process_packet(selective_ack(first - 1, first + 1..=first + 3))
+            .await
+            .unwrap();
+        sock.process_packet(selective_ack(first + 3, first + 5..=first + 7))
+            .await
+            .unwrap();
+        assert_eq!(sent_data(&mut rx), [first, first + 4]);
+        assert!(
+            sock.congestion.cwnd() >= 50_000,
+            "halved twice: {}",
+            sock.congestion.cwnd()
+        );
+
+        // A packet sent after that window is a loss of its own.
+        for _ in 0..4 {
+            sock.send_data(b"y").await.unwrap();
+        }
+        age_packets(&mut sock);
+        sock.process_packet(selective_ack(first + 9, first + 11..=first + 13))
+            .await
+            .unwrap();
+        assert!(sent_data(&mut rx).ends_with(&[first + 10]));
+        assert!(sock.congestion.cwnd() < 40_000);
+    }
+
+    /// Sequence numbers wrap; so must everything that compares them.
+    #[tokio::test]
+    async fn test_lost_packet_is_found_across_sequence_wrap() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        start_at(&mut sock, u16::MAX - 1);
+        for _ in 0..5 {
+            sock.send_data(b"x").await.unwrap();
+        }
+        sent_data(&mut rx);
+        age_packets(&mut sock);
+
+        // 65534 is missing; 65535, 0, and 1 have arrived.
+        let mut pkt = selective_ack(0, 2..=4);
+        pkt.ack_nr = u16::MAX - 2;
+        sock.process_packet(pkt).await.unwrap();
+        assert_eq!(sent_data(&mut rx), [u16::MAX - 1]);
     }
 
     /// Out-of-order data takes up receive window: a peer told otherwise sends

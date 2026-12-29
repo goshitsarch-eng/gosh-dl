@@ -43,7 +43,7 @@ async fn create_test_engine(temp_dir: &TempDir) -> std::sync::Arc<DownloadEngine
         .expect("Failed to create engine")
 }
 
-#[cfg(feature = "storage")]
+#[cfg(all(feature = "storage", feature = "recursive-http"))]
 async fn create_persistent_test_engine(
     temp_dir: &TempDir,
     database_name: &str,

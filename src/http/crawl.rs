@@ -9,6 +9,7 @@ use super::{HttpDownloader, ACCEPT_ENCODING_IDENTITY};
 use crate::error::{EngineError, NetworkErrorKind, ProtocolErrorKind, Result};
 use crate::types::{DownloadOptions, RecursiveEntry, RecursiveManifest, RecursiveOptions};
 use futures::stream::{FuturesOrdered, StreamExt};
+use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE, USER_AGENT};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -40,6 +41,10 @@ pub(crate) struct RedirectScope {
     root_url: Url,
     scope_prefix: String,
     same_host_only: bool,
+    /// The root as the caller named it. Its origin is the one the caller's
+    /// headers are for, even if it redirects elsewhere.
+    named_root: Url,
+    share_headers_across_hosts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +52,11 @@ pub(crate) struct PersistedRedirectScope {
     root_url: String,
     scope_prefix: String,
     same_host_only: bool,
+    /// Absent in records written before 0.8.0, like the next one
+    #[serde(default)]
+    named_root: Option<String>,
+    #[serde(default)]
+    share_headers_across_hosts: bool,
 }
 
 fn normalize_url(candidate: &str, base: &Url) -> Result<Url> {
@@ -129,11 +139,19 @@ fn normalized_scope_prefix(root: &Url, recursive: &RecursiveOptions) -> Result<S
 
 tokio::task_local! {
     /// Scope of the request the current task is sending; see [`scoped`].
-    static ACTIVE_SCOPE: RedirectScope;
+    static ACTIVE_SCOPE: ActiveScope;
+}
+
+#[derive(Clone)]
+struct ActiveScope {
+    scope: RedirectScope,
+    /// The request being sent carries nothing the caller supplied
+    stripped: bool,
 }
 
 /// Run `request` (the sending of one HTTP request) such that no redirect
-/// leading out of `scope` is followed.
+/// leading out of `scope` is followed, and none out of the origin that the
+/// caller's headers are for. [`send`] continues the latter without them.
 ///
 /// Looking at the final URL afterwards is too late: by then the request, with
 /// every custom header the caller supplied, has been delivered to the other
@@ -147,22 +165,83 @@ pub(crate) async fn scoped<F: std::future::Future>(
     request: F,
 ) -> F::Output {
     match scope {
-        Some(scope) => ACTIVE_SCOPE.scope(scope.clone(), request).await,
+        Some(scope) => {
+            let active = ActiveScope {
+                scope: scope.clone(),
+                stripped: false,
+            };
+            ACTIVE_SCOPE.scope(active, request).await
+        }
         None => request.await,
     }
 }
 
 /// Redirect policy hook: an error if the current request must not go to `url`.
-pub(crate) fn check_active_scope(url: &Url) -> std::result::Result<(), RedirectEscaped> {
-    let allowed = ACTIVE_SCOPE
-        .try_with(|scope| scope.contains(url))
-        .unwrap_or(true);
-    if allowed {
-        Ok(())
-    } else {
-        Err(RedirectEscaped(url.to_string()))
-    }
+pub(crate) fn check_active_scope(
+    url: &Url,
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ACTIVE_SCOPE
+        .try_with(|active| {
+            if !active.scope.contains(url) {
+                Err(RedirectEscaped(url.to_string()).into())
+            } else if !active.stripped && !active.scope.shares_headers_with(url) {
+                Err(LeavesHeaderOrigin(url.clone()).into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_or(Ok(()))
 }
+
+/// Send `request`. Inside [`scoped`], hosts the caller's headers are not for
+/// get the request without them, whether it goes there directly or through a
+/// redirect.
+pub(crate) async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let Ok(ActiveScope { scope, .. }) = ACTIVE_SCOPE.try_with(Clone::clone) else {
+        return request.send().await;
+    };
+    let (client, request) = request.build_split();
+    let mut request = request?;
+
+    if scope.shares_headers_with(request.url()) {
+        let again = request.try_clone();
+        let err = match client.execute(request).await {
+            Ok(response) => return Ok(response),
+            Err(err) => err,
+        };
+        let target = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<LeavesHeaderOrigin>())
+            .map(|LeavesHeaderOrigin(url)| url.clone());
+        match (target, again) {
+            (Some(target), Some(again)) => {
+                request = again;
+                *request.url_mut() = target;
+            }
+            _ => return Err(err),
+        }
+    }
+
+    // Keep only what this crate sets itself. The caller's headers can have
+    // any name, and URL credentials have become an `Authorization` header.
+    let headers = request.headers_mut();
+    let all = std::mem::take(headers);
+    for name in [USER_AGENT, ACCEPT_ENCODING, RANGE, IF_RANGE] {
+        if let Some(value) = all.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    let active = ActiveScope {
+        scope,
+        stripped: true,
+    };
+    ACTIVE_SCOPE.scope(active, client.execute(request)).await
+}
+
+/// A redirect was not followed because the request still carried headers that
+/// are not for the target.
+#[derive(Debug, thiserror::Error)]
+#[error("redirect leads to a host the request's headers are not for: {0}")]
+struct LeavesHeaderOrigin(Url);
 
 /// A redirect was not followed because it left the recursive scope.
 #[derive(Debug, thiserror::Error)]
@@ -186,7 +265,20 @@ impl RedirectScope {
             scope_prefix: normalized_scope_prefix(root_url, recursive)?,
             root_url: root_url.clone(),
             same_host_only: recursive.same_host_only,
+            named_root: root_url.clone(),
+            share_headers_across_hosts: recursive.share_headers_across_hosts,
         })
+    }
+
+    /// For a root that was named as `named_root` and redirected to this one.
+    pub(crate) fn named(mut self, named_root: Url) -> Self {
+        self.named_root = named_root;
+        self
+    }
+
+    /// Whether `url` may receive the headers the caller supplied.
+    fn shares_headers_with(&self, url: &Url) -> bool {
+        self.share_headers_across_hosts || same_origin(url, &self.named_root)
     }
 
     fn contains(&self, url: &Url) -> bool {
@@ -202,24 +294,34 @@ impl RedirectScope {
             root_url: self.root_url.as_str().to_string(),
             scope_prefix: self.scope_prefix.clone(),
             same_host_only: self.same_host_only,
+            named_root: Some(self.named_root.as_str().to_string()),
+            share_headers_across_hosts: self.share_headers_across_hosts,
         }
     }
 
     pub(crate) fn from_persisted(persisted: PersistedRedirectScope) -> Result<Self> {
-        let root_url = Url::parse(&persisted.root_url).map_err(|e| {
-            EngineError::invalid_input(
-                "runtime_metadata",
-                format!("Invalid persisted recursive root URL: {}", e),
-            )
-        })?;
+        let parse = |url: &str| {
+            Url::parse(url).map_err(|e| {
+                EngineError::invalid_input(
+                    "runtime_metadata",
+                    format!("Invalid persisted recursive root URL: {}", e),
+                )
+            })
+        };
 
-        let root_url = normalize_url(&persisted.root_url, &root_url)?;
+        let root_url = normalize_url(&persisted.root_url, &parse(&persisted.root_url)?)?;
         let scope_prefix = normalize_path(&persisted.scope_prefix, true)?;
+        let named_root = match &persisted.named_root {
+            Some(url) => parse(url)?,
+            None => root_url.clone(),
+        };
 
         Ok(Self {
             root_url,
             scope_prefix,
             same_host_only: persisted.same_host_only,
+            named_root,
+            share_headers_across_hosts: persisted.share_headers_across_hosts,
         })
     }
 }
@@ -730,7 +832,7 @@ async fn fetch_discovery_response(
                 }
             }
 
-            let mut response = scoped(Some(scope), request.send())
+            let mut response = scoped(Some(scope), send(request))
                 .await?
                 .error_for_status()?;
             let final_url = response.url().clone();
@@ -838,6 +940,7 @@ pub(crate) async fn discover(
         ));
     }
 
+    let named_root = root.clone();
     let mut queue = VecDeque::from([(root.clone(), 0usize)]);
     // Every page ever enqueued (fetched or not): dedup happens at enqueue
     // time so the frontier itself is bounded by MAX_DISCOVERED_PAGES.
@@ -861,7 +964,7 @@ pub(crate) async fn discover(
             };
 
             let request_url = with_root_credentials(&current_url, &root);
-            let scope = RedirectScope::for_root(&root, recursive)?;
+            let scope = RedirectScope::for_root(&root, recursive)?.named(named_root.clone());
             in_flight.push_back(async move {
                 let response = match tokio::time::timeout(
                     PAGE_FETCH_TIMEOUT,

@@ -3,6 +3,9 @@
 //! This module provides a mock BitTorrent peer that can be used to test
 //! torrent downloading functionality without needing real peers.
 
+// Included by several test crates, each of which uses a part of it.
+#![allow(dead_code)]
+
 use bitvec::prelude::*;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
@@ -39,9 +42,7 @@ impl MockPeerConfig {
     pub fn new(info_hash: [u8; 20], num_pieces: usize) -> Self {
         let mut peer_id = [0u8; 20];
         peer_id[0..8].copy_from_slice(b"-MO0001-");
-        for i in 8..20 {
-            peer_id[i] = rand::random();
-        }
+        peer_id[8..].fill_with(rand::random);
 
         Self {
             info_hash,
@@ -165,12 +166,10 @@ impl MockPeer {
                     }
                 }
                 PeerMessage::KeepAlive => {}
-                PeerMessage::Extended { id, payload } => {
-                    if id == 0 {
-                        // Extension handshake
-                        self.handle_extension_handshake(&mut stream, &payload)
-                            .await?;
-                    }
+                // Extension handshake
+                PeerMessage::Extended { id: 0, payload } => {
+                    self.handle_extension_handshake(&mut stream, &payload)
+                        .await?;
                 }
                 _ => {}
             }
@@ -192,7 +191,7 @@ impl MockPeer {
         }
 
         // Verify info hash
-        if &handshake[28..48] != &self.config.info_hash {
+        if handshake[28..48] != self.config.info_hash {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "Info hash mismatch",

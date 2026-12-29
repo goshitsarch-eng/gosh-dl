@@ -8,8 +8,6 @@ use reqwest::{Client, StatusCode};
 use std::path::Path;
 use tokio::fs;
 
-use super::ACCEPT_ENCODING_IDENTITY;
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RangedResponseContext<'a> {
     pub sent_if_range: bool,
@@ -134,27 +132,6 @@ pub async fn check_resume(
     })
 }
 
-/// Verify that a Range request returns the expected response
-pub async fn verify_range_support(client: &Client, url: &str, user_agent: &str) -> Result<bool> {
-    // Request just the first byte
-    let response = client
-        .get(url)
-        .header("User-Agent", user_agent)
-        .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY)
-        .header("Range", "bytes=0-0")
-        .send()
-        .await
-        .map_err(|e| {
-            EngineError::protocol(
-                ProtocolErrorKind::InvalidResponse,
-                format!("Range request failed: {}", e),
-            )
-        })?;
-
-    // Should get 206 Partial Content
-    Ok(response.status() == reqwest::StatusCode::PARTIAL_CONTENT)
-}
-
 /// Validate that a response to a ranged request honors the requested byte span.
 pub fn validate_ranged_response(
     expected_start: u64,
@@ -252,14 +229,6 @@ pub fn should_restart_without_ranges(err: &EngineError) -> bool {
     )
 }
 
-/// Calculate the range header value for resuming
-pub fn calculate_range_header(start: u64, end: Option<u64>) -> String {
-    match end {
-        Some(end) => format!("bytes={}-{}", start, end),
-        None => format!("bytes={}-", start),
-    }
-}
-
 /// Parse Content-Range header to extract byte positions
 ///
 /// Format: "bytes start-end/total" or "bytes start-end/*"
@@ -308,37 +277,6 @@ pub fn validate_resumed_position(expected_start: u64, content_range: &str) -> Re
     Ok(())
 }
 
-/// Determine if a partial file should be deleted and restarted
-pub async fn should_restart(
-    part_path: &Path,
-    expected_size: Option<u64>,
-    saved_etag: Option<&str>,
-    current_etag: Option<&str>,
-) -> bool {
-    // If file doesn't exist, no need to restart
-    if !part_path.exists() {
-        return false;
-    }
-
-    // If ETag changed, must restart
-    if let (Some(saved), Some(current)) = (saved_etag, current_etag) {
-        if saved != current {
-            return true;
-        }
-    }
-
-    // If we have expected size and partial is larger, restart
-    if let Some(expected) = expected_size {
-        if let Ok(metadata) = fs::metadata(part_path).await {
-            if metadata.len() > expected {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
 /// Clean up a partial file that can't be resumed
 pub async fn cleanup_partial(part_path: &Path) -> Result<()> {
     if part_path.exists() {
@@ -352,14 +290,6 @@ pub async fn cleanup_partial(part_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_calculate_range_header() {
-        assert_eq!(calculate_range_header(0, None), "bytes=0-");
-        assert_eq!(calculate_range_header(100, None), "bytes=100-");
-        assert_eq!(calculate_range_header(0, Some(99)), "bytes=0-99");
-        assert_eq!(calculate_range_header(1000, Some(1999)), "bytes=1000-1999");
-    }
 
     #[test]
     fn test_parse_content_range() {

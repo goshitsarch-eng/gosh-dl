@@ -18,14 +18,6 @@ use tokio::sync::RwLock;
 use crate::error::{EngineError, ProtocolErrorKind, Result};
 use crate::torrent::metainfo::Sha1Hash;
 
-/// Default bootstrap nodes for the Mainline DHT.
-pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
-    "router.bittorrent.com:6881",
-    "router.utorrent.com:6881",
-    "dht.transmissionbt.com:6881",
-    "dht.aelitis.com:6881",
-];
-
 /// DHT client for peer discovery.
 ///
 /// Wraps the mainline crate's DHT implementation with a simplified API.
@@ -346,14 +338,6 @@ impl DhtManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_default_bootstrap_nodes() {
-        assert!(!DEFAULT_BOOTSTRAP_NODES.is_empty());
-        for node in DEFAULT_BOOTSTRAP_NODES {
-            assert!(node.contains(':'), "Bootstrap node should have port");
-        }
-    }
 
     // Note: Integration tests that require network access are marked #[ignore]
     // and should be run with: cargo test dht -- --ignored

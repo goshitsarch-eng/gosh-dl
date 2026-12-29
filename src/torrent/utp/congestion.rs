@@ -35,8 +35,8 @@ pub(super) const NO_DELAY_SAMPLE: u32 = 0x7fff_ffff;
 /// RTT assumed until the first sample (microseconds)
 const INITIAL_RTT_US: u32 = 1_000_000;
 
-/// Retransmission timeout until the first RTT sample (microseconds)
-const INITIAL_RTO_US: u32 = 3_000_000;
+/// Retransmission timeout until the first RTT sample (microseconds, BEP 29)
+const INITIAL_RTO_US: u32 = 1_000_000;
 
 /// Upper limit for the backed-off timeout and for RTT samples (microseconds)
 const MAX_RTO_US: u32 = 60_000_000;
@@ -341,7 +341,32 @@ impl LedbatController {
         };
     }
 
-    /// Handle packet loss (timeout or triple duplicate ACK)
+    /// `bytes` in flight have been lost on the way.
+    pub fn on_left_flight(&mut self, bytes: u32) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
+    }
+
+    /// How old a packet has to be before acknowledgments of later ones mean
+    /// that it is lost, not just overtaken: a round trip plus its usual
+    /// variation, at most twice the round trip. Without this, jitter alone
+    /// would keep halving the window.
+    pub fn reordering_timeout(&self) -> Duration {
+        if self.rtt_us == INITIAL_RTT_US {
+            return Duration::ZERO; // nothing measured yet
+        }
+        let variation = (4 * self.rtt_var_us).clamp(self.rtt_us / 4, self.rtt_us);
+        Duration::from_micros(u64::from(self.rtt_us + variation))
+    }
+
+    /// Handle a loss that later acknowledgments revealed: data still gets
+    /// through, so halving the window is enough.
+    pub fn on_packet_lost(&mut self) {
+        self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+        self.ssthresh = self.cwnd;
+        self.in_slow_start = false;
+    }
+
+    /// Handle a loss noticed only by a timeout: nothing gets through
     pub fn on_loss(&mut self) {
         // Multiplicative decrease
         self.ssthresh = (self.cwnd / 2).max(MIN_CWND);
@@ -354,6 +379,12 @@ impl LedbatController {
         self.on_loss();
         // Double RTO on timeout (exponential backoff)
         self.rto_us = (self.rto_us * 2).min(MAX_RTO_US);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_cwnd(&mut self, cwnd: u32) {
+        self.cwnd = cwnd;
+        self.in_slow_start = false;
     }
 
     /// Reset for new connection

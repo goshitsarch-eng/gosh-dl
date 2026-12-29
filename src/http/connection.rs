@@ -4,7 +4,9 @@
 //! retry logic, and speed limiting capabilities.
 
 use crate::config::HttpConfig;
-use crate::error::{EngineError, NetworkErrorKind, Result};
+#[cfg(feature = "recursive-http")]
+use crate::error::NetworkErrorKind;
+use crate::error::{EngineError, Result};
 use crate::limiter::RateLimiter;
 use reqwest::Client;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -262,6 +264,15 @@ impl RetryPolicy {
     }
 }
 
+/// Send a request of a download. All of them go through here: those of a
+/// recursive job must not carry the caller's headers to just any host.
+pub(crate) async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    #[cfg(feature = "recursive-http")]
+    return super::crawl::send(request).await;
+    #[cfg(not(feature = "recursive-http"))]
+    request.send().await
+}
+
 /// Follow up to `max_redirects` redirects, none of them out of the recursive
 /// scope the request belongs to (if any).
 fn redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
@@ -298,6 +309,7 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Durati
 /// `max_attempts` counts *retries*, matching the download paths: the
 /// operation always runs once, then up to `max_attempts` more times for
 /// retryable errors (so `max_retries: 0` means "try exactly once").
+#[cfg(feature = "recursive-http")]
 pub async fn with_retry<F, T, Fut>(
     pool: &ConnectionPool,
     policy: &RetryPolicy,
@@ -477,6 +489,7 @@ mod tests {
         assert_eq!(calc.total(), 3000);
     }
 
+    #[cfg(feature = "recursive-http")]
     #[tokio::test]
     async fn with_retry_always_attempts_once() {
         // Original failure: `max_retries: 0` produced "Max retries exceeded"

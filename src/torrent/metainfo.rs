@@ -246,14 +246,7 @@ impl Metainfo {
             ));
         }
 
-        let pieces: Vec<Sha1Hash> = pieces_bytes
-            .chunks_exact(20)
-            .map(|chunk| {
-                let mut hash = [0u8; 20];
-                hash.copy_from_slice(chunk);
-                hash
-            })
-            .collect();
+        let pieces: Vec<Sha1Hash> = pieces_bytes.as_chunks::<20>().0.to_vec();
 
         // Private flag (BEP 27)
         let private = dict

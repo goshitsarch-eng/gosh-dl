@@ -72,11 +72,6 @@ impl ReservedBytes {
     pub fn supports_dht(&self) -> bool {
         (self.0[7] & 0x01) != 0
     }
-
-    /// Check if Fast Extension is supported (BEP 6)
-    pub fn supports_fast(&self) -> bool {
-        (self.0[7] & 0x04) != 0
-    }
 }
 
 /// Peer connection state
@@ -1288,34 +1283,6 @@ impl PeerConnection {
     }
 }
 
-/// Get the client name from a peer ID (Azureus-style)
-pub fn peer_id_to_client(peer_id: &[u8; 20]) -> Option<String> {
-    if peer_id[0] != b'-' || peer_id[7] != b'-' {
-        return None;
-    }
-
-    let client_id = std::str::from_utf8(&peer_id[1..3]).ok()?;
-    let version = std::str::from_utf8(&peer_id[3..7]).ok()?;
-
-    let client_name = match client_id {
-        "AZ" => "Azureus",
-        "BC" => "BitComet",
-        "BS" => "BTSlave",
-        "DE" => "Deluge",
-        "LT" => "libtorrent",
-        "QD" => "QQDownload",
-        "UT" => "uTorrent",
-        "TR" => "Transmission",
-        "GD" => "Gosh Downloader",
-        "qB" => "qBittorrent",
-        "AR" => "Arctic",
-        "FD" => "Free Download Manager",
-        _ => return Some(format!("{} {}", client_id, version)),
-    };
-
-    Some(format!("{} {}", client_name, version))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,23 +1351,10 @@ mod tests {
     }
 
     #[test]
-    fn test_peer_id_to_client() {
-        let mut peer_id = [0u8; 20];
-        peer_id[0..8].copy_from_slice(b"-UT4000-");
-        let client = peer_id_to_client(&peer_id);
-        assert_eq!(client, Some("uTorrent 4000".to_string()));
-
-        let mut peer_id = [0u8; 20];
-        peer_id[0..8].copy_from_slice(b"-GD0001-");
-        let client = peer_id_to_client(&peer_id);
-        assert_eq!(client, Some("Gosh Downloader 0001".to_string()));
-    }
-
-    #[test]
     fn test_bitfield_parsing() {
         // Simulate receiving a bitfield for 16 pieces where we have pieces 0, 2, 4, 6
         // Binary: 10101010 00000000
-        let bitfield = vec![0b10101010, 0b00000000];
+        let bitfield = [0b10101010, 0b00000000];
         let mut peer_pieces = bitvec![u8, Msb0; 0; 16];
 
         for (i, byte) in bitfield.iter().enumerate() {

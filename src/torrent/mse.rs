@@ -366,8 +366,6 @@ impl EncryptedStream {
 pub enum MseHandshakeResult {
     /// Encrypted connection established
     Encrypted(Box<EncryptedStream>),
-    /// Fell back to plaintext (returns stream and any buffered data)
-    Plaintext(TcpStream, Vec<u8>),
     /// Handshake failed
     Failed(EngineError),
 }
@@ -379,7 +377,7 @@ pub enum MseHandshakeResult {
 /// Perform MSE handshake as initiator (outgoing connection)
 ///
 /// Any failure before the crypto negotiation completes is reported as
-/// [`MseHandshakeResult::Failed`], never as `Plaintext`: our DH public key
+/// [`MseHandshakeResult::Failed`], never as a plaintext stream: our DH public key
 /// has already been written to `stream`, so a plaintext-only peer has either
 /// closed the socket or consumed those bytes as a (bad) BitTorrent handshake.
 /// The caller falls back by opening a *fresh* plaintext connection.
@@ -754,16 +752,6 @@ pub async fn connect_with_mse(
         EncryptionPolicy::Allowed | EncryptionPolicy::Preferred | EncryptionPolicy::Required => {
             match mse_handshake_outgoing(stream, info_hash, config).await {
                 MseHandshakeResult::Encrypted(enc) => Ok(PeerStream::Encrypted(enc)),
-                MseHandshakeResult::Plaintext(stream, _) => {
-                    if config.policy == EncryptionPolicy::Required {
-                        Err(EngineError::protocol(
-                            ProtocolErrorKind::PeerProtocol,
-                            "Encryption required but peer doesn't support it",
-                        ))
-                    } else {
-                        Ok(PeerStream::Plain(stream))
-                    }
-                }
                 MseHandshakeResult::Failed(e) => {
                     // Non-Required policies fall back to a fresh plaintext
                     // connection one level up (PeerConnection::connect).
@@ -868,11 +856,12 @@ mod tests {
     #[test]
     fn test_mse_config_crypto_provide() {
         // Test that crypto_provide reflects config options
-        let mut config = MseConfig::default();
-
         // Both allowed
-        config.allow_plaintext = true;
-        config.allow_rc4 = true;
+        let mut config = MseConfig {
+            allow_plaintext: true,
+            allow_rc4: true,
+            ..Default::default()
+        };
         let provide = config.crypto_provide();
         assert_eq!(provide, CRYPTO_PLAINTEXT | CRYPTO_RC4);
 
