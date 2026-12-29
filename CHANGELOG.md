@@ -55,6 +55,10 @@ integration test in the first two was confirmed to fail against 0.7.0.
   short links on a page with a very long URL could multiply into a manifest of
   hundreds of megabytes. Link extraction is linear now and such pages are
   skipped.
+- `serde_json` 1.0.157 and `serde_bencode` 0.2.5 are now the minimum versions,
+  for RUSTSEC-2026-0649, -0650, -0659, and -0715 (stack overflow on deeply
+  nested bencode, which the DHT library parses). `Cargo.lock` also moves
+  `curve25519-dalek` to 5.1.1 for RUSTSEC-2026-0620.
 
 ### Added
 - `RecursiveOptions::share_headers_across_hosts` (off by default), for jobs
