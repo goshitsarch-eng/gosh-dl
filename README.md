@@ -3,6 +3,7 @@
 A fast, embeddable download engine for Rust applications. Supports HTTP/HTTPS with multi-connection acceleration and BitTorrent features including DHT, PEX, outgoing encryption, and WebSeeds. Feature coverage and limits are listed below.
 
 [![Crates.io](https://img.shields.io/crates/v/gosh-dl.svg)](https://crates.io/crates/gosh-dl)
+[![User guide](https://img.shields.io/badge/documentation-user%20guide-2563EB.svg)](https://goshitsarch-eng-gosh-dl.docs7.io/)
 [![Documentation](https://docs.rs/gosh-dl/badge.svg)](https://docs.rs/gosh-dl)
 [![Docs available on Context7](https://img.shields.io/badge/Context7-docs%20available-blue.svg)](https://context7.com/goshitsarch-eng/gosh-dl)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -608,9 +609,10 @@ let config = EngineConfig::default()
 
 ## Documentation site
 
-[`docs/`](docs) holds the user guide as a
-[Docs7](https://context7.com/docs/docs7) site: `docs.json` and one MDX file per
-page. Preview it with Node.js 20.19 or newer:
+The user guide is at <https://goshitsarch-eng-gosh-dl.docs7.io/>.
+Its source is in [`docs/`](docs), a [Docs7](https://context7.com/docs/docs7) site:
+`docs.json` and one MDX file per page. Every push to `main` updates it. Preview
+changes with Node.js 20.19 or newer:
 
 ```bash
 npx @upstash/docs7 dev ./docs
