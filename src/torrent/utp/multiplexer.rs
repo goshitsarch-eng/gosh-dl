@@ -127,7 +127,9 @@ impl UtpMux {
         let send_tx = self.send_tx.clone();
 
         let recv_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 2048];
+            // The largest datagram there is: a longer one would be truncated
+            // silently, and the rest of its payload lost.
+            let mut buf = vec![0u8; 65536];
 
             loop {
                 match socket.recv_from(&mut buf).await {
@@ -152,8 +154,16 @@ impl UtpMux {
                         }
                     }
                     Err(e) => {
-                        tracing::error!("UDP receive error: {}", e);
-                        break;
+                        // Usually about a datagram we sent (Windows reports
+                        // ICMP port unreachable this way): every connection
+                        // depends on this loop, so it has to go on.
+                        tracing::debug!("UDP receive error: {}", e);
+                        if !matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                        ) {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
                     }
                 }
             }
@@ -191,6 +201,10 @@ impl UtpMux {
                 remote_addr,
                 conn_id: pkt.connection_id.wrapping_add(1),
             };
+            // Locked before looking at `connections`: accept() moves an entry
+            // from one map to the other under this lock, so the SYN is found
+            // in one of them.
+            let mut pending = pending.write();
             if let Some(tx) = connections.read().get(&conn_key).cloned() {
                 // Retransmitted SYN for an accepted connection: forward so
                 // the socket can re-ack.
@@ -202,7 +216,6 @@ impl UtpMux {
                 remote_addr,
                 conn_id: pkt.connection_id,
             };
-            let mut pending = pending.write();
             if pending.contains_key(&pending_key) {
                 return; // SYN retransmit while still in the backlog
             }
@@ -223,39 +236,79 @@ impl UtpMux {
             return;
         }
 
-        // Non-SYN packets carry the sender's send ID == our receive ID.
         // A RESET echoes whatever ID the resetter last saw, which may be our
-        // send ID instead — try the neighbors for those.
-        let candidate_ids: &[u16] = if pkt.is_reset() {
-            &[
+        // send ID instead of our receive ID. Neighboring IDs can belong to
+        // different connections, so offer it to each; the socket ignores a
+        // RESET that does not carry one of its own IDs.
+        if pkt.is_reset() {
+            for conn_id in [
                 pkt.connection_id,
                 pkt.connection_id.wrapping_add(1),
                 pkt.connection_id.wrapping_sub(1),
-            ]
-        } else {
-            &[pkt.connection_id]
-        };
-        for conn_id in candidate_ids {
-            let key = ConnectionKey {
-                remote_addr,
-                conn_id: *conn_id,
-            };
-            if let Some(tx) = connections.read().get(&key).cloned() {
-                if tx.try_send(pkt).is_err() {
-                    tracing::trace!(
-                        "uTP channel full/closed; dropping packet from {}",
-                        remote_addr
-                    );
+            ] {
+                let key = ConnectionKey {
+                    remote_addr,
+                    conn_id,
+                };
+                if let Some(tx) = connections.read().get(&key) {
+                    let _ = tx.try_send(pkt.clone());
                 }
-                return;
             }
+            return;
         }
 
-        if !pkt.is_reset() {
-            // Unknown connection: tell the peer to go away
-            let reset = Packet::reset(pkt.connection_id, 0, pkt.seq_nr);
-            let _ = send_tx.try_send((reset.encode(), remote_addr));
+        // Other packets carry the sender's send ID == our receive ID.
+        let key = ConnectionKey {
+            remote_addr,
+            conn_id: pkt.connection_id,
+        };
+        if let Some(tx) = connections.read().get(&key).cloned() {
+            if tx.try_send(pkt).is_err() {
+                tracing::trace!(
+                    "uTP channel full/closed; dropping packet from {}",
+                    remote_addr
+                );
+            }
+            return;
         }
+
+        // Unknown connection: tell the peer to go away
+        let reset = Packet::reset(pkt.connection_id, 0, pkt.seq_nr);
+        let _ = send_tx.try_send((reset.encode(), remote_addr));
+    }
+
+    /// Pick an unused receive ID for a connection to `remote_addr` and
+    /// register it. IDs wrap around and accepted connections use IDs chosen
+    /// by the peer, so the next one in line may be taken.
+    fn register_outgoing(
+        &self,
+        remote_addr: SocketAddr,
+        packet_tx: mpsc::Sender<Packet>,
+    ) -> io::Result<ConnectionKey> {
+        let pending = self.pending_incoming.read();
+        let mut connections = self.connections.write();
+        let mut next_id = self.next_conn_id.write();
+        for _ in 0..=u16::MAX / 2 {
+            let conn_id = *next_id;
+            *next_id = conn_id.wrapping_add(2);
+            let key = ConnectionKey {
+                remote_addr,
+                conn_id,
+            };
+            // Accepting a pending SYN registers its ID + 1
+            let pending_key = ConnectionKey {
+                remote_addr,
+                conn_id: conn_id.wrapping_sub(1),
+            };
+            if !connections.contains_key(&key) && !pending.contains_key(&pending_key) {
+                connections.insert(key, packet_tx);
+                return Ok(key);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "No free uTP connection ID",
+        ))
     }
 
     /// Build the cleanup hook that deregisters a connection when its driver
@@ -272,24 +325,13 @@ impl UtpMux {
 
     /// Connect to a remote peer
     pub async fn connect(&self, addr: SocketAddr) -> io::Result<UtpSocket> {
-        // Our receive ID; the SYN carries it and we send with +1.
-        let conn_id = {
-            let mut id = self.next_conn_id.write();
-            let current = *id;
-            *id = id.wrapping_add(2);
-            current
-        };
-
         let (packet_tx, packet_rx) = mpsc::channel(CONN_CHANNEL_CAPACITY);
-        let key = ConnectionKey {
-            remote_addr: addr,
-            conn_id,
-        };
-        self.connections.write().insert(key, packet_tx);
+        let key = self.register_outgoing(addr, packet_tx)?;
 
         let socket = UtpSocket::new_outgoing(
             addr,
-            conn_id,
+            // Our receive ID; the SYN carries it and we send with +1.
+            key.conn_id,
             self.send_tx.clone(),
             packet_rx,
             self.config.clone(),
@@ -311,23 +353,26 @@ impl UtpMux {
             let pending_conn = {
                 let mut pending = self.pending_incoming.write();
                 let key = pending.keys().next().copied();
-                key.and_then(|k| pending.remove(&k))
+                key.and_then(|k| pending.remove(&k)).map(|conn| {
+                    // We receive on SYN id + 1 (the initiator's send id).
+                    // Registered while `pending` is still locked, or a SYN
+                    // retransmit in between would find the connection in
+                    // neither map and queue it again.
+                    let key = ConnectionKey {
+                        remote_addr: conn.remote_addr,
+                        conn_id: conn.syn_packet.connection_id.wrapping_add(1),
+                    };
+                    self.connections.write().insert(key, conn.packet_tx);
+                    (key, conn.syn_packet, conn.packet_rx)
+                })
             };
 
-            if let Some(mut conn) = pending_conn {
-                let syn = &conn.syn_packet;
+            if let Some((key, syn, packet_rx)) = pending_conn {
                 let syn_conn_id = syn.connection_id;
                 let peer_seq_nr = syn.seq_nr;
-                let remote_addr = conn.remote_addr;
+                let remote_addr = key.remote_addr;
 
-                let packet_rx = conn.packet_rx.take().unwrap();
-
-                // We receive on SYN id + 1 (the initiator's send id)
-                let key = ConnectionKey {
-                    remote_addr,
-                    conn_id: syn_conn_id.wrapping_add(1),
-                };
-                self.connections.write().insert(key, conn.packet_tx);
+                let packet_rx = packet_rx.unwrap();
 
                 let socket = UtpSocket::new_incoming(
                     remote_addr,
@@ -482,8 +527,7 @@ mod tests {
     }
 
     /// Dropping a socket while it is still connected must deregister it
-    /// from the multiplexer; the driver task is aborted on drop, so the
-    /// cleanup cannot rely on the driver loop finishing.
+    /// from the multiplexer.
     #[tokio::test]
     async fn test_dropped_socket_deregisters_from_mux() {
         let mux_a = Arc::new(UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
@@ -511,7 +555,7 @@ mod tests {
         assert_eq!(mux_b.connection_count(), 1);
         assert_eq!(client.state().await, ConnectionState::Connected);
 
-        // Drop the client while connected (no FIN, no reset): its entry
+        // Drop the client while connected (no explicit shutdown): its entry
         // must still disappear from mux_a.
         drop(client);
         wait_for_connection_count(&mux_a, 0).await;
@@ -597,5 +641,181 @@ mod tests {
         );
 
         proxy_task.abort();
+    }
+
+    /// A socket error reported for one datagram (ICMP port unreachable, which
+    /// Windows reports on every UDP socket) must not end the receive loop
+    /// that all other connections depend on. `IP_RECVERR` makes Linux behave
+    /// the same way.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_receive_error_does_not_kill_mux() {
+        use std::os::fd::AsRawFd;
+
+        extern "C" {
+            fn setsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+        }
+        const IPPROTO_IP: i32 = 0;
+        const IP_RECVERR: i32 = 11;
+
+        let mux = UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let on = 1i32;
+        // SAFETY: valid fd, and `on` outlives the call.
+        let rc = unsafe {
+            setsockopt(
+                mux.socket.as_raw_fd(),
+                IPPROTO_IP,
+                IP_RECVERR,
+                std::ptr::from_ref(&on).cast(),
+                4,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket.local_addr().unwrap()
+        };
+        mux.send_tx
+            .send((Packet::syn(1, 1).encode(), closed_port))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        sender
+            .send_to(&Packet::syn(100, 1).encode(), mux.local_addr())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            mux.pending_incoming.read().len(),
+            1,
+            "mux stopped receiving after a per-datagram error"
+        );
+    }
+
+    /// Connection IDs wrap, and accepted connections use IDs the peer chose:
+    /// dialing must not evict a live connection from the routing table.
+    #[tokio::test]
+    async fn test_connect_skips_connection_id_in_use() {
+        let mux = UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let silent_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent_peer.local_addr().unwrap();
+
+        let (live_tx, mut live_rx) = mpsc::channel(4);
+        let live = ConnectionKey {
+            remote_addr: addr,
+            conn_id: 100,
+        };
+        mux.connections.write().insert(live, live_tx);
+        *mux.next_conn_id.write() = 100;
+
+        let dial =
+            tokio::time::timeout(std::time::Duration::from_millis(50), mux.connect(addr)).await;
+        assert!(dial.is_err(), "nobody answers this dial");
+        assert!(
+            matches!(live_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the live connection lost its packet channel"
+        );
+    }
+
+    /// A SYN retransmit racing `accept()` must not queue the connection a
+    /// second time: accepting the duplicate evicts the live connection.
+    #[tokio::test]
+    async fn test_syn_retransmit_racing_accept_is_not_duplicated() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mux = UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+
+        for conn_id in (0..40u16).step_by(2) {
+            let stop = Arc::new(AtomicBool::new(false));
+            let retransmits = {
+                let stop = Arc::clone(&stop);
+                let connections = Arc::clone(&mux.connections);
+                let pending = Arc::clone(&mux.pending_incoming);
+                let send_tx = mux.send_tx.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let syn = Packet::syn(conn_id, 1);
+                        UtpMux::route_packet(syn, addr, &connections, &pending, &send_tx);
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            while mux.pending_incoming.read().is_empty() {
+                std::thread::yield_now();
+            }
+            let socket = mux.accept().await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            retransmits.join().unwrap();
+            assert!(
+                mux.pending_incoming.read().is_empty(),
+                "connection {} was queued again after being accepted",
+                conn_id
+            );
+            drop(socket);
+        }
+    }
+
+    /// A RESET carries the ID we send with (our receive ID + 1), which is one
+    /// below the receive ID of the next connection dialed to that address.
+    #[tokio::test]
+    async fn test_reset_only_kills_the_connection_it_names() {
+        let mux_a = UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mux_b = Arc::new(UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
+        let server = {
+            let mux_b = Arc::clone(&mux_b);
+            tokio::spawn(async move {
+                let first = mux_b.accept().await.unwrap();
+                let second = mux_b.accept().await.unwrap();
+                (first, second)
+            })
+        };
+        let first = mux_a.connect(mux_b.local_addr()).await.unwrap();
+        let second = mux_a.connect(mux_b.local_addr()).await.unwrap();
+        let _server_socks = server.await.unwrap();
+
+        let first_send_id = first.inner().lock().await.send_conn_id;
+        let reset = Packet::reset(first_send_id, 0, 0);
+        mux_b
+            .send_tx
+            .send((reset.encode(), mux_a.local_addr()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert_eq!(second.state().await, ConnectionState::Connected);
+        assert_eq!(first.state().await, ConnectionState::Reset);
+    }
+
+    /// uTP sets no packet size limit. A datagram cut short by the receive
+    /// buffer still decodes, so the missing bytes would be acknowledged.
+    #[tokio::test]
+    async fn test_large_datagram_is_not_truncated() {
+        let mux = UtpMux::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (packet_tx, mut packet_rx) = mpsc::channel(4);
+        let key = ConnectionKey {
+            remote_addr: peer.local_addr().unwrap(),
+            conn_id: 7,
+        };
+        mux.connections.write().insert(key, packet_tx);
+
+        let data = Packet::data(7, 1, 0, vec![0xAB; 8000]);
+        peer.send_to(&data.encode(), mux.local_addr())
+            .await
+            .unwrap();
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(1), packet_rx.recv()).await;
+        assert_eq!(received.unwrap().unwrap().payload.len(), 8000);
     }
 }

@@ -4,7 +4,7 @@
 //! HTTP/HTTPS transfers. It splits files into segments and downloads
 //! them in parallel using multiple connections.
 
-use super::connection::RetryPolicy;
+use super::connection::{retry_after, RetryPolicy};
 use super::resume::{
     should_restart_without_ranges, validate_ranged_response, RangedResponseContext,
 };
@@ -82,6 +82,8 @@ pub struct SegmentedDownload {
     total_size: u64,
     /// Path to save the file
     save_path: PathBuf,
+    /// Where the data lives until the download is complete
+    part_path: PathBuf,
     /// Segments
     segments: Vec<Segment>,
     /// Whether server supports range requests (stored for resume validation)
@@ -130,6 +132,7 @@ impl SegmentedDownload {
         Self {
             url,
             total_size,
+            part_path: super::partial_path_for(&save_path),
             save_path,
             segments: Vec::new(),
             supports_range,
@@ -152,6 +155,12 @@ impl SegmentedDownload {
     /// Share the engine's file-conflict policy with this download.
     pub(crate) fn set_file_conflict_policy(&mut self, policy: Arc<std::sync::atomic::AtomicU8>) {
         self.conflict_policy = Some(policy);
+    }
+
+    /// Keep the unfinished data in `part_path` instead of the default
+    /// `<save_path>.part`, e.g. because another download owns that file.
+    pub(crate) fn set_part_path(&mut self, part_path: PathBuf) {
+        self.part_path = part_path;
     }
 
     /// The path the finished file was saved to. Equal to
@@ -270,9 +279,15 @@ impl SegmentedDownload {
             cancel_token,
             progress_callback,
         )
-        .await
+        .await?;
+        self.finalize().await
     }
 
+    /// Transfer every missing byte into the `.part` file.
+    ///
+    /// Does **not** rename it: the caller verifies the data first and then
+    /// calls [`finalize`](Self::finalize), so a corrupt file never appears
+    /// under (or replaces a good file at) the final name.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_with_scope<F>(
         &self,
@@ -337,6 +352,7 @@ impl SegmentedDownload {
             let total_size = self.total_size;
             let retry_policy = retry_policy.clone();
             let limiters = Arc::clone(&limiters);
+            let part_path = self.part_path.clone();
             #[cfg(feature = "recursive-http")]
             let redirect_scope = redirect_scope.clone();
 
@@ -369,6 +385,9 @@ impl SegmentedDownload {
                 // long transfer over a flaky link would die after
                 // `max_retries` interruptions in total.
                 let mut bytes_at_last_failure: u64 = already_downloaded;
+                // Mirrors this segment gave up on for good. Bounds the
+                // switching below even if every URL turns out to be dead.
+                let mut mirrors_dropped = 0usize;
 
                 // Check if already complete before entering retry loop
                 if start + segment_bytes > end {
@@ -423,7 +442,10 @@ impl SegmentedDownload {
                     request = request.header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY);
 
                     // Send request
-                    let response = match cancellable(&cancel_token, request.send()).await {
+                    let sent = request.send();
+                    #[cfg(feature = "recursive-http")]
+                    let sent = super::crawl::scoped(redirect_scope.as_ref(), sent);
+                    let response = match cancellable(&cancel_token, sent).await {
                         Err(_) => break 'retry Ok(()),
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
@@ -466,6 +488,29 @@ impl SegmentedDownload {
 
                     let status = response.status();
 
+                    // A mirror that answers with a permanent error (gone,
+                    // forbidden, range refused) says nothing about the other
+                    // URLs: stop using it and carry on elsewhere instead of
+                    // failing the whole download.
+                    let transient = status.is_server_error()
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                    if !status.is_success() && !transient && !is_primary {
+                        if let Some(m) = mirrors.as_ref() {
+                            mirrors_dropped += 1;
+                            if mirrors_dropped < m.all_urls().len()
+                                && m.failover_from(&request_url).is_some()
+                            {
+                                tracing::warn!(
+                                    "Mirror {} returned {}; dropping it",
+                                    request_url,
+                                    status
+                                );
+                                continue 'retry;
+                            }
+                        }
+                    }
+
                     // Handle 416 Range Not Satisfiable — not retryable
                     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
                         cancel_token.cancel();
@@ -478,8 +523,12 @@ impl SegmentedDownload {
                         ));
                     }
 
-                    // Handle server errors (5xx) with retry
-                    if status.is_server_error() {
+                    // Retry transient statuses (408, 429, 5xx). Opening many
+                    // connections at once is exactly what makes a server
+                    // answer 429, so treating it as fatal here would fail
+                    // downloads a single connection could complete.
+                    if transient {
+                        let requested_delay = retry_after(response.headers());
                         if let Some(m) = mirrors.as_ref() {
                             m.report_url_failure(&request_url);
                         }
@@ -496,7 +545,7 @@ impl SegmentedDownload {
                                 retry_policy.max_attempts,
                                 status
                             );
-                            let delay = retry_policy.delay_for_attempt(attempt - 1);
+                            let delay = retry_policy.delay_honouring(attempt - 1, requested_delay);
                             if cancellable(&cancel_token, tokio::time::sleep(delay))
                                 .await
                                 .is_err()
@@ -557,6 +606,9 @@ impl SegmentedDownload {
                                 continue 'retry;
                             }
                         }
+                        // The transfer starts over without ranges; whatever
+                        // the other segments still fetch would be discarded.
+                        cancel_token.cancel();
                         break 'retry Err(e);
                     }
 
@@ -657,9 +709,11 @@ impl SegmentedDownload {
                         }
                         .await;
                         if let Err(e) = write_result {
+                            // Every other segment writes to the same file.
+                            cancel_token.cancel();
                             break 'retry Err(EngineError::storage(
-                                StorageErrorKind::Io,
-                                PathBuf::new(),
+                                StorageErrorKind::from_io(&e),
+                                &part_path,
                                 format!("Write failed: {}", e),
                             ));
                         }
@@ -767,27 +821,18 @@ impl SegmentedDownload {
         }
 
         // Wait for all segment tasks to complete and collect errors
-        let mut segment_errors: Vec<String> = Vec::new();
-        let mut any_retryable = false;
-        let mut restart_without_ranges_reason: Option<String> = None;
+        let mut segment_errors: Vec<(usize, EngineError)> = Vec::new();
         for (idx, handle) in handles.into_iter().enumerate() {
             match handle.await {
                 Err(e) => {
                     // Task panicked
                     tracing::error!("Segment {} task panicked: {:?}", idx, e);
-                    segment_errors.push(format!("Segment {} panicked: {:?}", idx, e));
+                    segment_errors.push((idx, EngineError::Internal(format!("panicked: {:?}", e))));
                 }
                 Ok(Err(e)) => {
                     // Task returned an error
                     tracing::error!("Segment {} failed: {:?}", idx, e);
-                    if e.is_retryable() {
-                        any_retryable = true;
-                    }
-                    if restart_without_ranges_reason.is_none() && should_restart_without_ranges(&e)
-                    {
-                        restart_without_ranges_reason = Some(e.to_string());
-                    }
-                    segment_errors.push(format!("Segment {} failed: {}", idx, e));
+                    segment_errors.push((idx, e));
                 }
                 Ok(Ok(())) => {
                     // Task completed successfully
@@ -797,30 +842,7 @@ impl SegmentedDownload {
 
         // If any segments failed, return error
         if !segment_errors.is_empty() {
-            if let Some(reason) = restart_without_ranges_reason {
-                return Err(EngineError::protocol(
-                    ProtocolErrorKind::RangeNotSupported,
-                    format!(
-                        "Segmented download requires restart without ranges: {}",
-                        reason
-                    ),
-                ));
-            }
-            // Preserve retryability: if any segment had a retryable error,
-            // the aggregate should also be retryable so the engine can retry
-            let kind = if any_retryable {
-                NetworkErrorKind::ConnectionReset
-            } else {
-                NetworkErrorKind::Other
-            };
-            return Err(EngineError::network(
-                kind,
-                format!(
-                    "Download failed: {} segment(s) failed: {}",
-                    segment_errors.len(),
-                    segment_errors.join("; ")
-                ),
-            ));
+            return Err(combine_segment_errors(segment_errors));
         }
 
         // Sync file to disk
@@ -828,15 +850,15 @@ impl SegmentedDownload {
             let mut file = file.lock().await;
             file.flush().await.map_err(|e| {
                 EngineError::storage(
-                    StorageErrorKind::Io,
-                    &self.save_path,
+                    StorageErrorKind::from_io(&e),
+                    &self.part_path,
                     format!("Flush failed: {}", e),
                 )
             })?;
             file.sync_all().await.map_err(|e| {
                 EngineError::storage(
-                    StorageErrorKind::Io,
-                    &self.save_path,
+                    StorageErrorKind::from_io(&e),
+                    &self.part_path,
                     format!("Sync failed: {}", e),
                 )
             })?;
@@ -872,12 +894,6 @@ impl SegmentedDownload {
         };
         log_progress_invariant("segmented http download", &progress);
         progress_callback(progress);
-
-        // Check if complete
-        if total_downloaded >= self.total_size {
-            // Rename from .part to final name
-            self.finalize().await?;
-        }
 
         Ok(())
     }
@@ -930,8 +946,7 @@ impl SegmentedDownload {
 
     /// Prepare the output file
     async fn prepare_file(&self) -> Result<File> {
-        // Use .part extension during download
-        let part_path = self.part_path();
+        let part_path = &self.part_path;
 
         // Ensure parent directory exists
         if let Some(parent) = part_path.parent() {
@@ -949,12 +964,12 @@ impl SegmentedDownload {
             let file = OpenOptions::new()
                 .write(true)
                 .read(true)
-                .open(&part_path)
+                .open(part_path)
                 .await
                 .map_err(|e| {
                     EngineError::storage(
-                        StorageErrorKind::Io,
-                        &part_path,
+                        StorageErrorKind::from_io(&e),
+                        part_path,
                         format!("Open failed: {}", e),
                     )
                 })?;
@@ -964,8 +979,8 @@ impl SegmentedDownload {
             // would otherwise survive into the renamed final file.
             file.set_len(self.total_size).await.map_err(|e| {
                 EngineError::storage(
-                    StorageErrorKind::Io,
-                    &part_path,
+                    StorageErrorKind::from_io(&e),
+                    part_path,
                     format!("Truncate failed: {}", e),
                 )
             })?;
@@ -973,10 +988,10 @@ impl SegmentedDownload {
             file
         } else {
             // Create new file and pre-allocate
-            let file = File::create(&part_path).await.map_err(|e| {
+            let file = File::create(part_path).await.map_err(|e| {
                 EngineError::storage(
-                    StorageErrorKind::Io,
-                    &part_path,
+                    StorageErrorKind::from_io(&e),
+                    part_path,
                     format!("Create failed: {}", e),
                 )
             })?;
@@ -984,8 +999,8 @@ impl SegmentedDownload {
             // Pre-allocate space
             file.set_len(self.total_size).await.map_err(|e| {
                 EngineError::storage(
-                    StorageErrorKind::Io,
-                    &part_path,
+                    StorageErrorKind::from_io(&e),
+                    part_path,
                     format!("Pre-allocate failed: {}", e),
                 )
             })?;
@@ -996,26 +1011,21 @@ impl SegmentedDownload {
         Ok(file)
     }
 
-    /// Get the .part file path
-    fn part_path(&self) -> PathBuf {
-        let ext = self
-            .save_path
-            .extension()
-            .map(|e| format!("{}.part", e.to_string_lossy()))
-            .unwrap_or_else(|| "part".to_string());
-        self.save_path.with_extension(ext)
+    /// The file holding the data until the download is complete.
+    pub fn part_path(&self) -> &Path {
+        &self.part_path
     }
 
     /// Rename .part file to final name
-    async fn finalize(&self) -> Result<()> {
-        let part_path = self.part_path();
+    pub(crate) async fn finalize(&self) -> Result<()> {
+        let part_path = &self.part_path;
         if part_path.exists() {
             let policy = self
                 .conflict_policy
                 .as_ref()
                 .map(|p| crate::types::FileConflictPolicy::from_u8(p.load(Ordering::Relaxed)))
                 .unwrap_or_default();
-            let final_path = super::finalize_partial(&part_path, &self.save_path, policy).await?;
+            let final_path = super::finalize_partial(part_path, &self.save_path, policy).await?;
             *self.finalized_path.write() = Some(final_path);
         }
         Ok(())
@@ -1052,6 +1062,59 @@ impl SegmentedDownload {
         log_progress_invariant("segmented http download", &progress);
         progress
     }
+}
+
+/// One error for a download whose segments failed with `errors` (non-empty).
+///
+/// What the caller does next depends on the kind, so the decisive one must
+/// survive: a local disk error is not a network failure another mirror could
+/// fix, and an HTTP status such as `403` tells the application the link has
+/// expired.
+fn combine_segment_errors(mut errors: Vec<(usize, EngineError)>) -> EngineError {
+    if let Some(position) = errors
+        .iter()
+        .position(|(_, e)| matches!(e, EngineError::Storage { .. }))
+    {
+        return errors.swap_remove(position).1;
+    }
+    if let Some((_, reason)) = errors
+        .iter()
+        .find(|(_, e)| should_restart_without_ranges(e))
+    {
+        return EngineError::protocol(
+            ProtocolErrorKind::RangeNotSupported,
+            format!(
+                "Segmented download requires restart without ranges: {}",
+                reason
+            ),
+        );
+    }
+
+    // Preserve retryability: if any segment had a retryable error, the
+    // aggregate should also be retryable so the engine can retry
+    let kind = if errors.iter().any(|(_, e)| e.is_retryable()) {
+        NetworkErrorKind::ConnectionReset
+    } else {
+        errors
+            .iter()
+            .find_map(|(_, e)| match e {
+                EngineError::Network { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .unwrap_or(NetworkErrorKind::Other)
+    };
+    let details: Vec<String> = errors
+        .iter()
+        .map(|(idx, e)| format!("Segment {} failed: {}", idx, e))
+        .collect();
+    EngineError::network(
+        kind,
+        format!(
+            "Download failed: {} segment(s) failed: {}",
+            details.len(),
+            details.join("; ")
+        ),
+    )
 }
 
 /// Whether `segments` tile `[0, total_size)` exactly: contiguous, in index
@@ -1118,6 +1181,35 @@ pub async fn probe_server(
     )
     .await
     .map(|(capabilities, _)| capabilities)
+    .map_err(|failure| failure.error)
+}
+
+/// Why a probe failed, and how long the server asked us to stay away.
+pub(crate) struct ProbeFailure {
+    pub(crate) error: EngineError,
+    pub(crate) retry_after: Option<Duration>,
+}
+
+impl ProbeFailure {
+    fn status(response: &reqwest::Response, what: &str) -> Self {
+        let status = response.status();
+        Self {
+            error: EngineError::network(
+                NetworkErrorKind::HttpStatus(status.as_u16()),
+                format!("{what} returned: {status}"),
+            ),
+            retry_after: super::connection::retry_after(response.headers()),
+        }
+    }
+}
+
+impl From<reqwest::Error> for ProbeFailure {
+    fn from(error: reqwest::Error) -> Self {
+        Self {
+            error: error.into(),
+            retry_after: None,
+        }
+    }
 }
 
 /// Probe with `HEAD`; when that fails, probe with `GET` + `Range: bytes=0-0`.
@@ -1136,13 +1228,13 @@ pub async fn probe_server(
 pub(crate) async fn probe_with_get_fallback(
     head: reqwest::RequestBuilder,
     get: reqwest::RequestBuilder,
-) -> Result<(ServerCapabilities, reqwest::Url)> {
+) -> std::result::Result<(ServerCapabilities, reqwest::Url), ProbeFailure> {
     match probe_head(head).await {
         Ok(found) => Ok(found),
-        Err(head_err) => {
+        Err(failure) => {
             tracing::debug!(
                 "HEAD probe failed ({}); probing with a ranged GET instead",
-                head_err
+                failure.error
             );
             probe_ranged_get(get).await
         }
@@ -1151,18 +1243,14 @@ pub(crate) async fn probe_with_get_fallback(
 
 async fn probe_head(
     request: reqwest::RequestBuilder,
-) -> Result<(ServerCapabilities, reqwest::Url)> {
+) -> std::result::Result<(ServerCapabilities, reqwest::Url), ProbeFailure> {
     let response = request
         .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY)
         .send()
-        .await
-        .map_err(EngineError::from)?;
+        .await?;
 
     if !response.status().is_success() {
-        return Err(EngineError::network(
-            NetworkErrorKind::HttpStatus(response.status().as_u16()),
-            format!("HEAD request returned: {}", response.status()),
-        ));
+        return Err(ProbeFailure::status(&response, "HEAD request"));
     }
 
     Ok((
@@ -1176,13 +1264,12 @@ async fn probe_head(
 /// response abandons the transfer.
 async fn probe_ranged_get(
     request: reqwest::RequestBuilder,
-) -> Result<(ServerCapabilities, reqwest::Url)> {
+) -> std::result::Result<(ServerCapabilities, reqwest::Url), ProbeFailure> {
     let response = request
         .header("Accept-Encoding", ACCEPT_ENCODING_IDENTITY)
         .header("Range", "bytes=0-0")
         .send()
-        .await
-        .map_err(EngineError::from)?;
+        .await?;
 
     let status = response.status();
     let url = response.url().clone();
@@ -1213,10 +1300,7 @@ async fn probe_ranged_get(
         // headers describe it, but ranges evidently don't work.
         capabilities.supports_range = false;
     } else {
-        return Err(EngineError::network(
-            NetworkErrorKind::HttpStatus(status.as_u16()),
-            format!("GET probe returned: {}", status),
-        ));
+        return Err(ProbeFailure::status(&response, "GET probe"));
     }
 
     Ok((capabilities, url))
@@ -1244,10 +1328,12 @@ fn capabilities_from_headers(headers: &reqwest::header::HeaderMap) -> ServerCapa
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    // Not `to_str()`: plenty of servers put raw UTF-8 (or Latin-1) bytes in
+    // `filename="..."`, which `to_str()` rejects.
     let suggested_filename = headers
         .get("content-disposition")
-        .and_then(|v| v.to_str().ok())
-        .and_then(super::parse_content_disposition);
+        .map(|v| super::decode_header_text(v.as_bytes()))
+        .and_then(|v| super::parse_content_disposition(&v));
 
     ServerCapabilities {
         content_length,

@@ -72,10 +72,97 @@ struct ManagedDownload {
     /// `.part` file and before files are deleted.
     #[cfg(feature = "http")]
     draining_http: Option<tokio::task::JoinHandle<Result<()>>>,
+    /// The partial file this HTTP download has claimed (see
+    /// [`DownloadEngine::claim_part_path`]). `None` before the first start
+    /// and once completed.
+    #[cfg(feature = "http")]
+    part_path: Option<std::path::PathBuf>,
+    /// This download's own rate limiters, layered on top of the global pair.
+    /// They outlive any single worker so
+    /// [`DownloadEngine::set_speed_limits`] reaches a running transfer.
+    #[cfg(any(feature = "http", feature = "torrent"))]
+    download_limiter: Arc<crate::limiter::RateLimiter>,
+    #[cfg(feature = "torrent")]
+    upload_limiter: Arc<crate::limiter::RateLimiter>,
     #[cfg(all(feature = "http", feature = "recursive-http"))]
     redirect_scope: Option<crawl::RedirectScope>,
     #[cfg(all(feature = "http", feature = "recursive-http"))]
     recursive_group_id: Option<Uuid>,
+}
+
+impl ManagedDownload {
+    fn new(status: DownloadStatus, options: Option<DownloadOptions>) -> Self {
+        #[cfg(any(feature = "http", feature = "torrent"))]
+        let limiter = |limit: fn(&DownloadOptions) -> Option<u64>| {
+            Arc::new(crate::limiter::RateLimiter::new(
+                options.as_ref().and_then(limit),
+            ))
+        };
+        Self {
+            #[cfg(any(feature = "http", feature = "torrent"))]
+            download_limiter: limiter(|o| o.max_download_speed),
+            #[cfg(feature = "torrent")]
+            upload_limiter: limiter(|o| o.max_upload_speed),
+            status,
+            handle: None,
+            options,
+            #[cfg(feature = "torrent")]
+            cached_torrent_data: None,
+            restored_totals: None,
+            resuming: false,
+            #[cfg(feature = "http")]
+            cached_segments: None,
+            #[cfg(feature = "http")]
+            draining_http: None,
+            #[cfg(feature = "http")]
+            part_path: None,
+            #[cfg(all(feature = "http", feature = "recursive-http"))]
+            redirect_scope: None,
+            #[cfg(all(feature = "http", feature = "recursive-http"))]
+            recursive_group_id: None,
+        }
+    }
+
+    /// Where a finished HTTP download is saved.
+    #[cfg(feature = "http")]
+    fn final_path(&self) -> std::path::PathBuf {
+        let metadata = &self.status.metadata;
+        metadata
+            .save_dir
+            .join(metadata.filename.as_deref().unwrap_or("download"))
+    }
+
+    /// Where an unfinished HTTP download keeps its data.
+    #[cfg(feature = "http")]
+    fn partial_path(&self) -> std::path::PathBuf {
+        self.part_path
+            .clone()
+            .unwrap_or_else(|| crate::http::partial_path_for(&self.final_path()))
+    }
+
+    /// The partial file no other download may touch, if there is one: an
+    /// unfinished download's claimed file or, for records written before
+    /// claims existed, the default name if it holds any data.
+    #[cfg(feature = "http")]
+    fn owned_partial_path(&self) -> Option<std::path::PathBuf> {
+        if self.status.kind != DownloadKind::Http
+            || self.status.state == DownloadState::Completed
+            || (self.part_path.is_none() && self.status.progress.completed_size == 0)
+        {
+            return None;
+        }
+        Some(self.partial_path())
+    }
+}
+
+/// Compare partial-file paths the way the strictest common filesystem does:
+/// on macOS and Windows `A.zip.part` and `a.zip.part` are the same file.
+#[cfg(feature = "http")]
+fn partial_path_key(path: &std::path::Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase()
 }
 
 #[cfg(all(feature = "http", feature = "recursive-http"))]
@@ -107,6 +194,9 @@ struct PersistedDownloadRuntimeMetadata {
     /// seed-ratio decisions survive restarts.
     #[serde(default)]
     torrent_totals: Option<(u64, u64)>,
+    /// The partial file an unfinished HTTP download has claimed.
+    #[serde(default)]
+    part_path: Option<std::path::PathBuf>,
 }
 
 #[cfg(all(feature = "http", feature = "recursive-http"))]
@@ -544,20 +634,7 @@ impl DownloadEngine {
                     // lifetime transfer totals survive a crash.
                     #[cfg(feature = "torrent")]
                     let runtime_json = match &d.handle {
-                        Some(DownloadHandle::Torrent(h)) => {
-                            let totals = h.downloader.transfer_totals();
-                            d.options.as_ref().and_then(|opts| {
-                                self.build_persisted_runtime_metadata(
-                                    opts,
-                                    Some(totals),
-                                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                                    d.redirect_scope.as_ref(),
-                                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                                    d.recursive_group_id,
-                                )
-                                .ok()
-                            })
-                        }
+                        Some(DownloadHandle::Torrent(_)) => self.runtime_metadata_json(d).ok(),
                         _ => None,
                     };
                     #[cfg(not(feature = "torrent"))]
@@ -753,26 +830,21 @@ impl DownloadEngine {
             };
 
             // Insert into downloads map
-            self.downloads.write().insert(
-                status.id,
-                ManagedDownload {
-                    status: restored_status,
-                    handle: None,
-                    options: restored_options,
-                    #[cfg(feature = "torrent")]
-                    cached_torrent_data: None,
-                    restored_totals,
-                    resuming: false,
-                    #[cfg(feature = "http")]
-                    cached_segments,
-                    #[cfg(feature = "http")]
-                    draining_http: None,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    redirect_scope,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    recursive_group_id,
-                },
-            );
+            self.downloads.write().insert(status.id, {
+                let mut download = ManagedDownload::new(restored_status, restored_options);
+                download.restored_totals = restored_totals;
+                #[cfg(feature = "http")]
+                {
+                    download.cached_segments = cached_segments;
+                    download.part_path = parsed_runtime.and_then(|r| r.part_path);
+                }
+                #[cfg(all(feature = "http", feature = "recursive-http"))]
+                {
+                    download.redirect_scope = redirect_scope;
+                    download.recursive_group_id = recursive_group_id;
+                }
+                download
+            });
 
             tracing::info!(
                 "Restored download {} ({}) in state {:?}",
@@ -934,7 +1006,7 @@ impl DownloadEngine {
         // Extract filename from URL or options. URL segments are
         // percent-decoded (`file%20name.zip` -> `file name.zip`); the decoded
         // name is validated below so an encoded traversal cannot slip through.
-        let filename = options.filename.clone().or_else(|| {
+        let url_name = || {
             parsed_url
                 .path_segments()
                 .and_then(|mut segments| segments.next_back())
@@ -944,9 +1016,20 @@ impl DownloadEngine {
                         .map(|decoded| decoded.into_owned())
                         .unwrap_or_else(|_| s.to_string())
                 })
-        });
+        };
+        let filename = match &options.filename {
+            Some(name) => Some(name.clone()),
+            // Left open: the server is asked first, and the name it (or,
+            // failing that, the URL) gives is filled in before any data is
+            // written.
+            None if options.prefer_server_filename => None,
+            None => url_name(),
+        };
 
-        let name = filename.clone().unwrap_or_else(|| "download".to_string());
+        let name = filename
+            .clone()
+            .or_else(url_name)
+            .unwrap_or_else(|| "download".to_string());
         // Lifecycle operations use this path before a worker starts, including
         // cancel-with-delete. Reject unsafe names before storing the download.
         crate::http::validate_filename_components(&name)?;
@@ -984,39 +1067,15 @@ impl DownloadEngine {
             completed_at: None,
         };
 
-        let runtime_metadata_json = self.build_persisted_runtime_metadata(
-            &options,
-            None,
-            #[cfg(all(feature = "http", feature = "recursive-http"))]
-            redirect_scope.as_ref(),
-            #[cfg(all(feature = "http", feature = "recursive-http"))]
-            recursive_group_id,
-        )?;
-
         // Insert into downloads map
+        #[allow(unused_mut)]
+        let mut download = ManagedDownload::new(status, Some(options.clone()));
+        #[cfg(all(feature = "http", feature = "recursive-http"))]
         {
-            let mut downloads = self.downloads.write();
-            downloads.insert(
-                id,
-                ManagedDownload {
-                    status: status.clone(),
-                    handle: None,
-                    options: Some(options.clone()),
-                    #[cfg(feature = "torrent")]
-                    cached_torrent_data: None,
-                    restored_totals: None,
-                    resuming: false,
-                    #[cfg(feature = "http")]
-                    cached_segments: None,
-                    #[cfg(feature = "http")]
-                    draining_http: None,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    redirect_scope,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    recursive_group_id,
-                },
-            );
+            download.redirect_scope = redirect_scope;
+            download.recursive_group_id = recursive_group_id;
         }
+        self.downloads.write().insert(id, download);
 
         #[cfg(all(feature = "http", feature = "recursive-http"))]
         if let Some(group_id) = recursive_group_id {
@@ -1026,17 +1085,7 @@ impl DownloadEngine {
         }
 
         // Persist to database
-        if let Some(ref storage) = self.storage {
-            if let Err(e) = storage.save_download(&status).await {
-                tracing::warn!("Failed to persist new download {}: {}", id, e);
-            }
-            if let Err(e) = storage
-                .save_runtime_metadata(id, &runtime_metadata_json)
-                .await
-            {
-                tracing::warn!("Failed to persist runtime metadata for {}: {}", id, e);
-            }
-        }
+        self.persist_record(id).await;
 
         // Emit event
         let _ = self.event_tx.send(DownloadEvent::Added { id });
@@ -1451,36 +1500,76 @@ impl DownloadEngine {
         }
     }
 
-    fn build_persisted_runtime_metadata(
-        &self,
-        options: &DownloadOptions,
-        torrent_totals: Option<(u64, u64)>,
-        #[cfg(all(feature = "http", feature = "recursive-http"))] redirect_scope: Option<
-            &crawl::RedirectScope,
-        >,
-        #[cfg(all(feature = "http", feature = "recursive-http"))] recursive_group_id: Option<Uuid>,
-    ) -> Result<String> {
+    /// The part of a download's persistent record that is not in its status.
+    fn runtime_metadata_json(&self, download: &ManagedDownload) -> Result<String> {
+        let torrent_totals = match &download.handle {
+            #[cfg(feature = "torrent")]
+            Some(DownloadHandle::Torrent(h)) => Some(h.downloader.transfer_totals()),
+            _ => download.restored_totals,
+        };
         let runtime = PersistedDownloadRuntimeMetadata {
             #[cfg(all(feature = "http", feature = "recursive-http"))]
-            recursive_child: redirect_scope.map(|redirect_scope| PersistedRecursiveChildState {
-                redirect_scope: redirect_scope.to_persisted(),
-                recursive_group_id,
-                fail_fast: recursive_group_id
-                    .and_then(|group_id| {
-                        self.recursive_groups
-                            .read()
-                            .get(&group_id)
-                            .map(|g| g.fail_fast)
-                    })
-                    .unwrap_or(false),
+            recursive_child: download.redirect_scope.as_ref().map(|redirect_scope| {
+                PersistedRecursiveChildState {
+                    redirect_scope: redirect_scope.to_persisted(),
+                    recursive_group_id: download.recursive_group_id,
+                    fail_fast: download
+                        .recursive_group_id
+                        .and_then(|group_id| {
+                            self.recursive_groups
+                                .read()
+                                .get(&group_id)
+                                .map(|g| g.fail_fast)
+                        })
+                        .unwrap_or(false),
+                }
             }),
-            options: Some(options.clone()),
+            options: download.options.clone(),
             torrent_totals,
+            #[cfg(feature = "http")]
+            part_path: download.part_path.clone(),
+            #[cfg(not(feature = "http"))]
+            part_path: None,
         };
 
         serde_json::to_string(&runtime).map_err(|e| {
             EngineError::Internal(format!("Failed to serialize runtime metadata: {}", e))
         })
+    }
+
+    /// Write a download's status and runtime metadata to storage, if there
+    /// is one. Failures are logged: the transfer itself is unaffected.
+    async fn persist_record(&self, id: DownloadId) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let (status, runtime_json) = {
+            let downloads = self.downloads.read();
+            let Some(download) = downloads.get(&id) else {
+                return;
+            };
+            (
+                download.status.clone(),
+                self.runtime_metadata_json(download),
+            )
+        };
+        if let Err(e) = storage.save_download(&status).await {
+            tracing::warn!("Failed to persist download {}: {}", id, e);
+        }
+        let saved = match runtime_json {
+            Ok(json) => storage.save_runtime_metadata(id, &json).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = saved {
+            tracing::warn!("Failed to persist runtime metadata for {}: {}", id, e);
+        }
+        let unchanged = {
+            let downloads = self.downloads.read();
+            downloads.get(&id).map(|d| &d.status.state) == Some(&status.state)
+        };
+        if !unchanged {
+            self.reconcile_stale_snapshot(storage, id).await;
+        }
     }
 
     fn parse_persisted_runtime_metadata(
@@ -1684,50 +1773,14 @@ impl DownloadEngine {
         };
 
         // Insert into downloads map
-        {
-            let mut downloads = self.downloads.write();
-            downloads.insert(
-                id,
-                ManagedDownload {
-                    status: status.clone(),
-                    handle: None,
-                    options: Some(options.clone()),
-                    #[cfg(feature = "torrent")]
-                    cached_torrent_data: options.start_paused.then(|| torrent_data.to_vec()),
-                    restored_totals: None,
-                    resuming: false,
-                    #[cfg(feature = "http")]
-                    cached_segments: None,
-                    #[cfg(feature = "http")]
-                    draining_http: None,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    redirect_scope: None,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    recursive_group_id: None,
-                },
-            );
-        }
+        #[allow(unused_mut)]
+        let mut download = ManagedDownload::new(status, Some(options.clone()));
+        download.cached_torrent_data = options.start_paused.then(|| torrent_data.to_vec());
+        self.insert_torrent(id, download)?;
 
         // Persist to database
+        self.persist_record(id).await;
         if let Some(ref storage) = self.storage {
-            if let Err(e) = storage.save_download(&status).await {
-                tracing::warn!("Failed to persist new torrent download {}: {}", id, e);
-            }
-            match self.build_persisted_runtime_metadata(
-                &options,
-                None,
-                #[cfg(all(feature = "http", feature = "recursive-http"))]
-                None,
-                #[cfg(all(feature = "http", feature = "recursive-http"))]
-                None,
-            ) {
-                Ok(runtime_json) => {
-                    if let Err(e) = storage.save_runtime_metadata(id, &runtime_json).await {
-                        tracing::warn!("Failed to persist runtime metadata for {}: {}", id, e);
-                    }
-                }
-                Err(e) => tracing::warn!("Failed to serialize options for {}: {}", id, e),
-            }
             // Save raw torrent data for crash recovery
             if let Err(e) = storage.save_torrent_data(id, torrent_data).await {
                 tracing::warn!("Failed to persist torrent data for {}: {}", id, e);
@@ -1739,7 +1792,7 @@ impl DownloadEngine {
 
         // Start the torrent download
         if !options.start_paused {
-            if let Err(e) = self.start_torrent(id, metainfo, save_dir, options).await {
+            if let Err(e) = self.start_torrent(id, metainfo, save_dir, options) {
                 // See add_http: don't strand an entry the caller can't reach.
                 let _ = self.cancel(id, false).await;
                 return Err(e);
@@ -1808,58 +1861,17 @@ impl DownloadEngine {
         };
 
         // Insert into downloads map
-        {
-            let mut downloads = self.downloads.write();
-            downloads.insert(
-                id,
-                ManagedDownload {
-                    status: status.clone(),
-                    handle: None,
-                    options: Some(options.clone()),
-                    #[cfg(feature = "torrent")]
-                    cached_torrent_data: None,
-                    restored_totals: None,
-                    resuming: false,
-                    #[cfg(feature = "http")]
-                    cached_segments: None,
-                    #[cfg(feature = "http")]
-                    draining_http: None,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    redirect_scope: None,
-                    #[cfg(all(feature = "http", feature = "recursive-http"))]
-                    recursive_group_id: None,
-                },
-            );
-        }
+        self.insert_torrent(id, ManagedDownload::new(status, Some(options.clone())))?;
 
         // Persist to database
-        if let Some(ref storage) = self.storage {
-            if let Err(e) = storage.save_download(&status).await {
-                tracing::warn!("Failed to persist new magnet download {}: {}", id, e);
-            }
-            match self.build_persisted_runtime_metadata(
-                &options,
-                None,
-                #[cfg(all(feature = "http", feature = "recursive-http"))]
-                None,
-                #[cfg(all(feature = "http", feature = "recursive-http"))]
-                None,
-            ) {
-                Ok(runtime_json) => {
-                    if let Err(e) = storage.save_runtime_metadata(id, &runtime_json).await {
-                        tracing::warn!("Failed to persist runtime metadata for {}: {}", id, e);
-                    }
-                }
-                Err(e) => tracing::warn!("Failed to serialize options for {}: {}", id, e),
-            }
-        }
+        self.persist_record(id).await;
 
         // Emit event
         let _ = self.event_tx.send(DownloadEvent::Added { id });
 
         // Start the magnet download
         if !options.start_paused {
-            if let Err(e) = self.start_magnet(id, magnet, save_dir, options).await {
+            if let Err(e) = self.start_magnet(id, magnet, save_dir, options) {
                 // See add_http: don't strand an entry the caller can't reach.
                 let _ = self.cancel(id, false).await;
                 return Err(e);
@@ -1896,6 +1908,7 @@ impl DownloadEngine {
             tick_interval_ms: config.torrent.tick_interval_ms,
             connect_interval_secs: config.torrent.connect_interval_secs,
             choking_interval_secs: config.torrent.choking_interval_secs,
+            http: config.http.clone(),
             enable_utp: config.torrent.utp.enabled
                 && config.torrent.utp.policy != crate::config::TransportPolicy::TcpOnly,
             enable_endgame: config.torrent.enable_endgame,
@@ -1909,62 +1922,86 @@ impl DownloadEngine {
         }
     }
 
-    /// Start a torrent download task
+    /// Start downloading a torrent whose metainfo is known.
     #[cfg(feature = "torrent")]
-    async fn start_torrent(
+    fn start_torrent(
         &self,
         id: DownloadId,
         metainfo: Metainfo,
         save_dir: std::path::PathBuf,
         options: DownloadOptions,
     ) -> Result<()> {
-        let torrent_config = self.build_torrent_runtime_config(&options);
-        let (webseed_config, encryption_config, transport_policy, tcp_fallback) = {
-            let config = self.config.read();
-            // Honor the configured policy as-is: the old special-case that
-            // silently rewrote a default "Preferred" config to "Disabled"
-            // meant the documented default was actually plaintext-only.
-            let encryption = config.torrent.encryption.clone();
-            (
-                config.torrent.webseed.clone(),
-                encryption,
-                config.torrent.utp.policy,
-                config.torrent.utp.tcp_fallback,
-            )
-        };
-
-        let downloader = Arc::new(TorrentDownloader::from_torrent(
+        let downloader = TorrentDownloader::from_torrent(
             id,
             metainfo,
             save_dir,
-            torrent_config,
+            self.build_torrent_runtime_config(&options),
             self.event_tx.clone(),
-        )?);
-        downloader.set_webseed_config(webseed_config);
-        downloader.set_mse_config(encryption_config);
-        downloader.set_transport_policy(transport_policy, tcp_fallback);
+        )?;
+        self.launch_torrent(id, downloader, options)
+    }
+
+    /// Start downloading from a magnet link (fetches the metainfo first).
+    #[cfg(feature = "torrent")]
+    fn start_magnet(
+        &self,
+        id: DownloadId,
+        magnet: MagnetUri,
+        save_dir: std::path::PathBuf,
+        options: DownloadOptions,
+    ) -> Result<()> {
+        let downloader = TorrentDownloader::from_magnet(
+            id,
+            magnet,
+            save_dir,
+            self.build_torrent_runtime_config(&options),
+            self.event_tx.clone(),
+        )?;
+        self.launch_torrent(id, downloader, options)
+    }
+
+    /// Configure `downloader` and spawn the worker that queues for a slot and
+    /// then drives it.
+    #[cfg(feature = "torrent")]
+    fn launch_torrent(
+        &self,
+        id: DownloadId,
+        downloader: TorrentDownloader,
+        options: DownloadOptions,
+    ) -> Result<()> {
+        let downloader = Arc::new(downloader);
         {
-            // All torrent traffic draws from the engine's global limiters,
-            // plus per-download limits when the options specify them.
-            let mut down = vec![Arc::clone(&self.global_download_limiter)];
-            if let Some(l) = options.max_download_speed.filter(|l| *l > 0) {
-                down.push(Arc::new(crate::limiter::RateLimiter::new(Some(l))));
-            }
-            let mut up = vec![Arc::clone(&self.global_upload_limiter)];
-            if let Some(l) = options.max_upload_speed.filter(|l| *l > 0) {
-                up.push(Arc::new(crate::limiter::RateLimiter::new(Some(l))));
-            }
-            downloader.set_rate_limiters(down, up);
+            let config = self.config.read();
+            downloader.set_webseed_config(config.torrent.webseed.clone());
+            // Honor the configured policy as-is: the old special-case that
+            // silently rewrote a default "Preferred" config to "Disabled"
+            // meant the documented default was actually plaintext-only.
+            downloader.set_mse_config(config.torrent.encryption.clone());
+            downloader
+                .set_transport_policy(config.torrent.utp.policy, config.torrent.utp.tcp_fallback);
         }
-        // Restore lifetime transfer totals so seed-ratio decisions survive
-        // restarts.
-        if let Some((downloaded, uploaded)) = {
+        {
             let mut downloads = self.downloads.write();
-            downloads
+            let download = downloads
                 .get_mut(&id)
-                .and_then(|d| d.restored_totals.take())
-        } {
-            downloader.set_transfer_totals(downloaded, uploaded);
+                .ok_or_else(|| EngineError::NotFound(id.to_string()))?;
+            // All torrent traffic draws from the engine's global limiters
+            // plus the download's own.
+            downloader.set_rate_limiters(
+                vec![
+                    Arc::clone(&self.global_download_limiter),
+                    Arc::clone(&download.download_limiter),
+                ],
+                vec![
+                    Arc::clone(&self.global_upload_limiter),
+                    Arc::clone(&download.upload_limiter),
+                ],
+            );
+            // Restore lifetime transfer totals so seed-ratio decisions
+            // survive restarts.
+            if let Some((downloaded, uploaded)) = download.restored_totals.take() {
+                downloader.set_transfer_totals(downloaded, uploaded);
+            }
         }
 
         // Apply selected files for partial download
@@ -1977,335 +2014,165 @@ impl DownloadEngine {
             downloader.set_sequential(sequential);
         }
 
-        let downloader_clone = Arc::clone(&downloader);
         let engine = self.arc()?;
-        let priority_queue = Arc::clone(&self.priority_queue);
-        let priority = options.priority;
 
         // Update state
         self.update_state(id, DownloadState::Queued)?;
 
-        let task = tokio::spawn(async move {
-            // Torrents respect the same engine-wide concurrency limit and
-            // priority ordering as HTTP downloads. The permit is held for the
-            // life of the task (including seeding). If the task is aborted
-            // while still waiting here, cancel()/shutdown() clear the
-            // abandoned queue entry via priority_queue.remove(id).
-            let _permit = priority_queue.acquire(id, priority).await;
-            engine.update_state(id, DownloadState::Connecting)?;
-
-            // Start the download (announces to trackers, verifies existing pieces)
-            if let Err(e) = Arc::clone(&downloader_clone).start().await {
-                let error_msg = e.to_string();
-                engine.update_state(
-                    id,
-                    DownloadState::Error {
-                        kind: format!("{:?}", e),
-                        message: error_msg.clone(),
-                        retryable: e.is_retryable(),
-                    },
-                )?;
-                // Persist error state to storage
-                if let Some(ref storage) = engine.storage {
-                    let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                    if let Some(status) = status {
-                        if let Err(e) = storage.save_download(&status).await {
-                            tracing::debug!("Failed to persist error state for {}: {}", id, e);
-                        }
-                    }
-                }
-                let _ = engine.event_tx.send(DownloadEvent::Failed {
-                    id,
-                    error: error_msg,
-                    retryable: e.is_retryable(),
-                });
-                return Ok(());
-            }
-
-            // Update state to downloading
-            engine.update_state(id, DownloadState::Downloading)?;
-            let _ = engine.event_tx.send(DownloadEvent::Started { id });
-
-            // Run the peer connection loop
-            let downloader_ref = Arc::clone(&downloader_clone);
-            if let Err(e) = downloader_clone.run_peer_loop().await {
-                let error_msg = e.to_string();
-                engine.update_state(
-                    id,
-                    DownloadState::Error {
-                        kind: format!("{:?}", e),
-                        message: error_msg.clone(),
-                        retryable: e.is_retryable(),
-                    },
-                )?;
-                // Persist error state to storage
-                if let Some(ref storage) = engine.storage {
-                    let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                    if let Some(status) = status {
-                        if let Err(e) = storage.save_download(&status).await {
-                            tracing::debug!("Failed to persist error state for {}: {}", id, e);
-                        }
-                    }
-                }
-                let _ = engine.event_tx.send(DownloadEvent::Failed {
-                    id,
-                    error: error_msg,
-                    retryable: e.is_retryable(),
-                });
-            } else if downloader_ref.is_complete() {
-                // Torrent completed successfully
-                let should_complete = {
-                    let mut downloads = engine.downloads.write();
-                    if let Some(download) = downloads.get_mut(&id) {
-                        if download.status.state == DownloadState::Paused {
-                            false
-                        } else {
-                            download.status.state = DownloadState::Completed;
-                            download.status.completed_at = Some(Utc::now());
-                            true
-                        }
-                    } else {
-                        false
-                    }
-                };
-
-                if should_complete {
-                    // Persist completed state to storage
-                    if let Some(ref storage) = engine.storage {
-                        let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                        if let Some(status) = status {
-                            if let Err(e) = storage.save_download(&status).await {
-                                tracing::debug!(
-                                    "Failed to persist completed state for {}: {}",
-                                    id,
-                                    e
-                                );
-                            }
-                        }
-                    }
-
-                    let _ = engine.event_tx.send(DownloadEvent::Completed { id });
-                }
-            }
-
-            Ok(())
-        });
-
-        let progress_task =
-            Self::spawn_torrent_progress_task(self.arc()?, id, Arc::clone(&downloader));
+        let task = tokio::spawn(Self::run_torrent(
+            Arc::clone(&engine),
+            id,
+            Arc::clone(&downloader),
+        ));
+        let progress_task = Self::spawn_torrent_progress_task(engine, id, Arc::clone(&downloader));
 
         // Store the handle
-        {
-            let mut downloads = self.downloads.write();
-            if let Some(download) = downloads.get_mut(&id) {
+        let mut downloads = self.downloads.write();
+        match downloads.get_mut(&id) {
+            Some(download) => {
                 download.handle = Some(DownloadHandle::Torrent(TorrentDownloadHandle {
                     downloader,
                     task,
                     progress_task,
                 }));
+            }
+            None => {
+                // Cancelled in the meantime: nobody holds a handle that
+                // could stop this worker any more.
+                drop(downloads);
+                task.abort();
+                progress_task.abort();
+                self.priority_queue.remove(id);
             }
         }
 
         Ok(())
     }
 
-    /// Start a magnet download task
+    /// Body of a torrent's worker task.
+    ///
+    /// Torrents respect the same engine-wide concurrency limit and priority
+    /// ordering as HTTP downloads. The slot is given back once the data is
+    /// complete: a seeding torrent downloads nothing, and with the default
+    /// seed ratio a few unpopular ones would otherwise block the queue for
+    /// good.
+    ///
+    /// If the task is aborted while still waiting for its slot, the caller
+    /// clears the abandoned queue entry via `priority_queue.remove(id)`.
     #[cfg(feature = "torrent")]
-    async fn start_magnet(
-        &self,
+    async fn run_torrent(
+        engine: Arc<Self>,
         id: DownloadId,
-        magnet: MagnetUri,
-        save_dir: std::path::PathBuf,
-        options: DownloadOptions,
+        downloader: Arc<TorrentDownloader>,
     ) -> Result<()> {
-        let torrent_config = self.build_torrent_runtime_config(&options);
-        let (webseed_config, encryption_config, transport_policy, tcp_fallback) = {
-            let config = self.config.read();
-            // Honor the configured policy as-is: the old special-case that
-            // silently rewrote a default "Preferred" config to "Disabled"
-            // meant the documented default was actually plaintext-only.
-            let encryption = config.torrent.encryption.clone();
-            (
-                config.torrent.webseed.clone(),
-                encryption,
-                config.torrent.utp.policy,
-                config.torrent.utp.tcp_fallback,
-            )
-        };
-
-        let downloader = Arc::new(TorrentDownloader::from_magnet(
-            id,
-            magnet,
-            save_dir,
-            torrent_config,
-            self.event_tx.clone(),
-        )?);
-        downloader.set_webseed_config(webseed_config);
-        downloader.set_mse_config(encryption_config);
-        downloader.set_transport_policy(transport_policy, tcp_fallback);
-        {
-            // All torrent traffic draws from the engine's global limiters,
-            // plus per-download limits when the options specify them.
-            let mut down = vec![Arc::clone(&self.global_download_limiter)];
-            if let Some(l) = options.max_download_speed.filter(|l| *l > 0) {
-                down.push(Arc::new(crate::limiter::RateLimiter::new(Some(l))));
-            }
-            let mut up = vec![Arc::clone(&self.global_upload_limiter)];
-            if let Some(l) = options.max_upload_speed.filter(|l| *l > 0) {
-                up.push(Arc::new(crate::limiter::RateLimiter::new(Some(l))));
-            }
-            downloader.set_rate_limiters(down, up);
-        }
-        // Restore lifetime transfer totals so seed-ratio decisions survive
-        // restarts.
-        if let Some((downloaded, uploaded)) = {
-            let mut downloads = self.downloads.write();
-            downloads
-                .get_mut(&id)
-                .and_then(|d| d.restored_totals.take())
-        } {
-            downloader.set_transfer_totals(downloaded, uploaded);
-        }
-
-        if let Some(ref selected) = options.selected_files {
-            downloader.set_selected_files(Some(selected));
-        }
-
-        // Apply sequential download mode if requested
-        if let Some(sequential) = options.sequential {
-            downloader.set_sequential(sequential);
-        }
-
-        let downloader_clone = Arc::clone(&downloader);
-        let engine = self.arc()?;
-        let priority_queue = Arc::clone(&self.priority_queue);
-        let priority = options.priority;
-
-        // Update state
-        self.update_state(id, DownloadState::Queued)?;
-
-        let task = tokio::spawn(async move {
-            // Torrents respect the same engine-wide concurrency limit and
-            // priority ordering as HTTP downloads. The permit is held for the
-            // life of the task (including seeding). If the task is aborted
-            // while still waiting here, cancel()/shutdown() clear the
-            // abandoned queue entry via priority_queue.remove(id).
-            let _permit = priority_queue.acquire(id, priority).await;
-            engine.update_state(id, DownloadState::Connecting)?;
-
-            // Start the download (announces to trackers)
-            if let Err(e) = Arc::clone(&downloader_clone).start().await {
-                let error_msg = e.to_string();
-                engine.update_state(
-                    id,
-                    DownloadState::Error {
-                        kind: format!("{:?}", e),
-                        message: error_msg.clone(),
-                        retryable: e.is_retryable(),
-                    },
-                )?;
-                // Persist error state to storage
-                if let Some(ref storage) = engine.storage {
-                    let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                    if let Some(status) = status {
-                        if let Err(e) = storage.save_download(&status).await {
-                            tracing::debug!("Failed to persist error state for {}: {}", id, e);
-                        }
-                    }
-                }
-                let _ = engine.event_tx.send(DownloadEvent::Failed {
-                    id,
-                    error: error_msg,
-                    retryable: e.is_retryable(),
-                });
+        let priority = engine.get_priority(id).unwrap_or_default();
+        let mut permit = tokio::select! {
+            permit = engine.priority_queue.acquire(id, priority) => Some(permit),
+            _ = engine.shutdown.cancelled() => {
+                engine.priority_queue.remove(id);
                 return Ok(());
             }
+        };
 
-            // Update state - for magnets, we're initially fetching metadata
-            engine.update_state(id, DownloadState::Downloading)?;
-            let _ = engine.event_tx.send(DownloadEvent::Started { id });
+        if !engine.advance_state(id, DownloadState::Connecting) {
+            return Ok(());
+        }
 
-            // Run the peer connection loop (handles both downloading and metadata fetching for magnets)
-            let downloader_ref = Arc::clone(&downloader_clone);
-            if let Err(e) = downloader_clone.run_peer_loop().await {
-                let error_msg = e.to_string();
-                engine.update_state(
-                    id,
-                    DownloadState::Error {
-                        kind: format!("{:?}", e),
-                        message: error_msg.clone(),
-                        retryable: e.is_retryable(),
-                    },
-                )?;
-                // Persist error state to storage
-                if let Some(ref storage) = engine.storage {
-                    let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                    if let Some(status) = status {
-                        if let Err(e) = storage.save_download(&status).await {
-                            tracing::debug!("Failed to persist error state for {}: {}", id, e);
-                        }
+        let outcome = async {
+            // Verify existing pieces and start announcing
+            Arc::clone(&downloader).start().await?;
+            if engine.advance_state(id, DownloadState::Downloading) {
+                let _ = engine.event_tx.send(DownloadEvent::Started { id });
+            }
+
+            // Drive the peer connections (for magnets this also fetches the
+            // metadata)
+            let peer_loop = Arc::clone(&downloader).run_peer_loop();
+            tokio::pin!(peer_loop);
+            loop {
+                tokio::select! {
+                    result = &mut peer_loop => break result,
+                    _ = downloader.seeding_started(), if permit.is_some() => {
+                        permit = None;
                     }
                 }
-                let _ = engine.event_tx.send(DownloadEvent::Failed {
-                    id,
-                    error: error_msg,
-                    retryable: e.is_retryable(),
-                });
-            } else if downloader_ref.is_complete() {
-                // Magnet download completed successfully
-                let should_complete = {
-                    let mut downloads = engine.downloads.write();
-                    if let Some(download) = downloads.get_mut(&id) {
-                        if download.status.state == DownloadState::Paused {
-                            false
-                        } else {
-                            download.status.state = DownloadState::Completed;
-                            download.status.completed_at = Some(Utc::now());
-                            true
-                        }
-                    } else {
-                        false
-                    }
-                };
+            }
+        }
+        .await;
 
-                if should_complete {
-                    // Persist completed state to storage
-                    if let Some(ref storage) = engine.storage {
-                        let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                        if let Some(status) = status {
-                            if let Err(e) = storage.save_download(&status).await {
-                                tracing::debug!(
-                                    "Failed to persist completed state for {}: {}",
-                                    id,
-                                    e
-                                );
-                            }
-                        }
-                    }
-
+        match outcome {
+            Err(e) => {
+                engine.fail_download(id, &e).await;
+            }
+            // The loop also ends when the torrent is stopped from outside
+            // (engine shutdown); only reaching the seeding goal completes it.
+            Ok(()) if downloader.seeding_finished() => {
+                if engine.mark_completed(id, |_| {}) {
+                    engine.persist_record(id).await;
                     let _ = engine.event_tx.send(DownloadEvent::Completed { id });
                 }
             }
-
-            Ok(())
-        });
-
-        let progress_task =
-            Self::spawn_torrent_progress_task(self.arc()?, id, Arc::clone(&downloader));
-
-        // Store the handle
-        {
-            let mut downloads = self.downloads.write();
-            if let Some(download) = downloads.get_mut(&id) {
-                download.handle = Some(DownloadHandle::Torrent(TorrentDownloadHandle {
-                    downloader,
-                    task,
-                    progress_task,
-                }));
-            }
+            Ok(()) => {}
         }
 
         Ok(())
+    }
+
+    /// Add a new torrent to the download list, unless the same torrent is
+    /// already there and unfinished: two workers would write the same files
+    /// and compete for the same peers. A finished or failed entry does not
+    /// stop the torrent from being added again.
+    #[cfg(feature = "torrent")]
+    fn insert_torrent(&self, id: DownloadId, download: ManagedDownload) -> Result<()> {
+        let mut downloads = self.downloads.write();
+        let unfinished = |state: &DownloadState| !state.is_finished();
+        if let Some(twin) = Self::torrent_twin(&downloads, id, &download.status, unfinished) {
+            return Err(EngineError::AlreadyExists(twin.to_string()));
+        }
+        downloads.insert(id, download);
+        Ok(())
+    }
+
+    /// Refuse to start a torrent that another entry is already running. Such
+    /// pairs come from adding a torrent again after it failed, and from
+    /// records written before duplicates were rejected. A paused twin does
+    /// not count, or neither of the two could ever be resumed.
+    #[cfg(feature = "torrent")]
+    fn ensure_no_running_twin(&self, id: DownloadId) -> Result<()> {
+        let downloads = self.downloads.read();
+        let Some(download) = downloads.get(&id) else {
+            return Ok(()); // for the caller to report
+        };
+        let running = |state: &DownloadState| state.is_active() || *state == DownloadState::Queued;
+        match Self::torrent_twin(&downloads, id, &download.status, running) {
+            Some(twin) => Err(EngineError::AlreadyExists(twin.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Another entry for the torrent of `status`, writing to the same place,
+    /// in a state that satisfies `matches`.
+    #[cfg(feature = "torrent")]
+    fn torrent_twin(
+        downloads: &HashMap<DownloadId, ManagedDownload>,
+        id: DownloadId,
+        status: &DownloadStatus,
+        matches: impl Fn(&DownloadState) -> bool,
+    ) -> Option<DownloadId> {
+        let metadata = &status.metadata;
+        if status.kind == DownloadKind::Http || metadata.info_hash.is_none() {
+            return None;
+        }
+        downloads
+            .iter()
+            .find(|(other_id, other)| {
+                **other_id != id
+                    && other.status.kind != DownloadKind::Http
+                    && matches(&other.status.state)
+                    && other.status.metadata.info_hash == metadata.info_hash
+                    && other.status.metadata.save_dir == metadata.save_dir
+            })
+            .map(|(other_id, _)| *other_id)
     }
 
     #[cfg(feature = "torrent")]
@@ -2421,7 +2288,6 @@ impl DownloadEngine {
         self.retire_http_worker(id).await;
         let http = Arc::clone(&self.http);
         let priority_queue = Arc::clone(&self.priority_queue);
-        let priority = options.priority;
         let cancel_token = tokio_util::sync::CancellationToken::new();
         let cancel_token_clone = cancel_token.clone();
 
@@ -2436,6 +2302,9 @@ impl DownloadEngine {
         let task = tokio::spawn(async move {
             // Acquire priority queue permit for concurrent limit, bailing out
             // promptly if the download is paused/cancelled while still queued.
+            // The priority is read here, not captured earlier, so a
+            // set_priority() that lands before the task runs is not lost.
+            let priority = engine.get_priority(id).unwrap_or_default();
             let _permit = tokio::select! {
                 permit = priority_queue.acquire(id, priority) => permit,
                 _ = cancel_token_clone.cancelled() => {
@@ -2446,14 +2315,13 @@ impl DownloadEngine {
                 }
             };
 
-            // Check if cancelled before starting
-            if cancel_token_clone.is_cancelled() {
+            // Update state to connecting then downloading. Refused if the
+            // download was paused or cancelled in the meantime.
+            if !engine.advance_state(id, DownloadState::Connecting)
+                || !engine.advance_state(id, DownloadState::Downloading)
+            {
                 return Ok(());
             }
-
-            // Update state to connecting then downloading
-            engine.update_state(id, DownloadState::Connecting)?;
-            engine.update_state(id, DownloadState::Downloading)?;
             let _ = engine.event_tx.send(DownloadEvent::Started { id });
 
             // Get save path and options
@@ -2558,10 +2426,21 @@ impl DownloadEngine {
             };
 
             // Per-download speed limit, layered on top of the global limiter
-            let per_download_limiter = options
-                .max_download_speed
-                .filter(|l| *l > 0)
-                .map(|l| Arc::new(crate::limiter::RateLimiter::new(Some(l))));
+            let per_download_limiter = engine
+                .downloads
+                .read()
+                .get(&id)
+                .map(|d| Arc::clone(&d.download_limiter));
+
+            // Learn the output name as soon as the server gives it, and
+            // reserve a partial file nobody else is using.
+            let part_path_claim: crate::http::PartPathClaim = {
+                let engine = Arc::clone(&engine);
+                Arc::new(move |save_path| {
+                    let engine = Arc::clone(&engine);
+                    Box::pin(async move { engine.claim_part_path(id, save_path).await })
+                })
+            };
 
             // Perform the download (uses segmented if server supports it)
             let cookies_opt = if cookies.is_empty() {
@@ -2574,6 +2453,14 @@ impl DownloadEngine {
             let mut saved_segments = saved_segments;
             let result = loop {
                 let attempt_url = active_url.clone();
+                // Once a name is settled every mirror uses it, whatever its
+                // own Content-Disposition says.
+                let filename = filename.clone().or_else(|| {
+                    let downloads = engine.downloads.read();
+                    downloads
+                        .get(&id)
+                        .and_then(|d| d.status.metadata.filename.clone())
+                });
                 let attempt_result = http
                     .download_segmented_with_scope(
                         &attempt_url,
@@ -2589,10 +2476,11 @@ impl DownloadEngine {
                         max_connections,
                         min_segment_size,
                         cancel_token_clone.clone(),
-                        saved_segments.take(),
+                        saved_segments.clone(),
                         Some(Arc::clone(&validators_cell)),
                         per_download_limiter.clone(),
                         Some(Arc::clone(&mirror_manager)),
+                        Some(Arc::clone(&part_path_claim)),
                         {
                             let progress_callback = Arc::clone(&progress_callback);
                             move |progress| progress_callback(progress)
@@ -2627,7 +2515,10 @@ impl DownloadEngine {
                                     next_url
                                 );
                                 active_url = next_url.to_string();
-                                saved_segments = None;
+                                // Outdated once an attempt has used them.
+                                if segmented_ref_for_task.read().is_some() {
+                                    saved_segments = None;
+                                }
                                 continue;
                             }
                         }
@@ -2638,41 +2529,17 @@ impl DownloadEngine {
 
             match result {
                 Ok((final_path, _segmented_download)) => {
-                    // Update status to completed (but not if paused - race condition)
-                    let should_complete = {
-                        let mut downloads = engine.downloads.write();
-                        if let Some(download) = downloads.get_mut(&id) {
-                            // Don't overwrite Paused state - user paused before completion
-                            if download.status.state == DownloadState::Paused {
-                                false
-                            } else {
-                                download.status.state = DownloadState::Completed;
-                                download.status.completed_at = Some(Utc::now());
-                                download.status.metadata.filename = final_path
-                                    .strip_prefix(&download.status.metadata.save_dir)
-                                    .ok()
-                                    .map(|s| s.to_string_lossy().to_string());
-                                true
-                            }
-                        } else {
-                            false
-                        }
-                    };
+                    let completed = engine.mark_completed(id, |download| {
+                        download.status.metadata.filename = final_path
+                            .strip_prefix(&download.status.metadata.save_dir)
+                            .ok()
+                            .map(|s| s.to_string_lossy().to_string());
+                        download.part_path = None;
+                        download.cached_segments = None;
+                    });
 
-                    if should_complete {
-                        // Persist completed state to storage
-                        if let Some(ref storage) = engine.storage {
-                            let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                            if let Some(status) = status {
-                                if let Err(e) = storage.save_download(&status).await {
-                                    tracing::debug!(
-                                        "Failed to persist completed state for {}: {}",
-                                        id,
-                                        e
-                                    );
-                                }
-                            }
-                        }
+                    if completed {
+                        engine.persist_record(id).await;
 
                         // Clean up saved segments from storage
                         if let Some(ref storage) = engine.storage {
@@ -2694,9 +2561,6 @@ impl DownloadEngine {
                     let _ = e;
                 }
                 Err(e) => {
-                    let retryable = e.is_retryable();
-                    let error_msg = e.to_string();
-
                     // Save segment progress so retries can resume from where we left off
                     #[cfg(feature = "http")]
                     {
@@ -2726,36 +2590,14 @@ impl DownloadEngine {
                         }
                     }
 
-                    // Update status to error
-                    engine.update_state(
-                        id,
-                        DownloadState::Error {
-                            kind: format!("{:?}", e),
-                            message: error_msg.clone(),
-                            retryable,
-                        },
-                    )?;
-
-                    // Persist error state to storage
-                    if let Some(ref storage) = engine.storage {
-                        let status = engine.downloads.read().get(&id).map(|d| d.status.clone());
-                        if let Some(status) = status {
-                            if let Err(e) = storage.save_download(&status).await {
-                                tracing::debug!("Failed to persist error state for {}: {}", id, e);
-                            }
-                        }
-                    }
-
-                    let _ = engine.event_tx.send(DownloadEvent::Failed {
-                        id,
-                        error: error_msg.clone(),
-                        retryable,
-                    });
+                    let _failed = engine.fail_download(id, &e).await;
 
                     #[cfg(feature = "recursive-http")]
-                    {
+                    if _failed {
                         engine.emit_recursive_job_updates_for_child(id);
-                        engine.trigger_recursive_fail_fast(id, &error_msg).await?;
+                        engine
+                            .trigger_recursive_fail_fast(id, &e.to_string())
+                            .await?;
                         engine.remove_recursive_group_member(recursive_group_id, id);
                     }
                 }
@@ -2765,15 +2607,17 @@ impl DownloadEngine {
         });
 
         // Store the handle
-        {
-            let mut downloads = self.downloads.write();
-            if let Some(download) = downloads.get_mut(&id) {
+        match self.downloads.write().get_mut(&id) {
+            Some(download) => {
                 download.handle = Some(DownloadHandle::Http(HttpDownloadHandle {
                     cancel_token,
                     task,
                     segmented_download: segmented_ref,
                 }));
             }
+            // Cancelled in the meantime: nobody holds a handle that could
+            // stop this worker any more.
+            None => cancel_token.cancel(),
         }
 
         Ok(())
@@ -2789,7 +2633,7 @@ impl DownloadEngine {
         let mut torrent_to_stop = None;
         #[cfg(feature = "http")]
         let mut http_to_drain = None;
-        let (status_to_save, segments_to_save) = {
+        let segments_to_save = {
             let mut downloads = self.downloads.write();
             let download = downloads
                 .get_mut(&id)
@@ -2852,13 +2696,15 @@ impl DownloadEngine {
             });
             let _ = self.event_tx.send(DownloadEvent::Paused { id });
 
-            // Cache segments in memory for storage-less pause/resume
+            // Cache segments in memory for storage-less pause/resume. A
+            // worker that never got as far as laying out segments leaves the
+            // earlier ones valid.
             #[cfg(feature = "http")]
-            {
+            if segments.is_some() {
                 download.cached_segments = segments.clone();
             }
 
-            (download.status.clone(), segments)
+            segments
         };
 
         #[cfg(feature = "torrent")]
@@ -2872,20 +2718,22 @@ impl DownloadEngine {
             self.drain_http_worker(id, task).await;
         }
 
-        // Persist to database
-        if let Some(ref storage) = self.storage {
-            if let Err(e) = storage.save_download(&status_to_save).await {
-                tracing::warn!("Failed to persist paused download {}: {}", id, e);
-            }
+        // Persist to database. The status is read again: a worker that had
+        // already moved the finished file into place when it was told to
+        // stop has completed the download.
+        self.persist_record(id).await;
+        let completed = self
+            .status(id)
+            .is_none_or(|status| status.state == DownloadState::Completed);
+        if let (Some(storage), Some(segments), false) = (&self.storage, segments_to_save, completed)
+        {
             // Save HTTP segments for resume
-            if let Some(segments) = segments_to_save {
-                if let Err(e) = storage.save_segments(id, &segments).await {
-                    tracing::warn!(
-                        "Failed to persist segments for paused download {}: {}",
-                        id,
-                        e
-                    );
-                }
+            if let Err(e) = storage.save_segments(id, &segments).await {
+                tracing::warn!(
+                    "Failed to persist segments for paused download {}: {}",
+                    id,
+                    e
+                );
             }
         }
 
@@ -2897,9 +2745,13 @@ impl DownloadEngine {
     /// A failed HTTP download continues from the segment progress saved
     /// when it failed (when the server still supports ranges and the remote
     /// file is unchanged); a failed torrent re-checks its pieces on disk and
-    /// re-enters the queue. Completed downloads are not resumable.
+    /// re-enters the queue. Completed downloads are not resumable. Fails with
+    /// [`EngineError::AlreadyExists`] if another entry for the same torrent
+    /// and directory is running.
     pub async fn resume(&self, id: DownloadId) -> Result<()> {
         self.ensure_accepting_work()?;
+        #[cfg(feature = "torrent")]
+        self.ensure_no_running_twin(id)?;
 
         // Get download info and determine type
         #[allow(unused_variables)]
@@ -3014,14 +2866,14 @@ impl DownloadEngine {
                     };
 
                     // Fall back to in-memory cached segments (for storage-less pause/resume)
+                    // They stay cached, in case the server cannot be reached
+                    // this time either.
                     if saved_segments.is_none() {
-                        let mut downloads = self.downloads.write();
-                        if let Some(download) = downloads.get_mut(&id) {
-                            saved_segments = download.cached_segments.take();
-                            if saved_segments.is_some() {
-                                tracing::debug!("Using cached segments for download {}", id);
-                            }
-                        }
+                        saved_segments = self
+                            .downloads
+                            .read()
+                            .get(&id)
+                            .and_then(|download| download.cached_segments.clone());
                     }
 
                     self.start_download(id, url, options, saved_segments)
@@ -3064,11 +2916,9 @@ impl DownloadEngine {
                             .clone()
                             .unwrap_or_else(|| self.config.read().download_dir.clone());
                         if let Some(metainfo) = metainfo {
-                            self.start_torrent(id, (*metainfo).clone(), save_dir, options)
-                                .await?;
+                            self.start_torrent(id, (*metainfo).clone(), save_dir, options)?;
                         } else if let Some(uri) = magnet_uri {
-                            self.start_magnet(id, MagnetUri::parse(&uri)?, save_dir, options)
-                                .await?;
+                            self.start_magnet(id, MagnetUri::parse(&uri)?, save_dir, options)?;
                         } else {
                             return Err(EngineError::Internal(
                                 "torrent has no metainfo for resume".into(),
@@ -3087,7 +2937,7 @@ impl DownloadEngine {
                                     .map(|d| d.status.metadata.save_dir.clone())
                                     .unwrap_or_else(|| self.config.read().download_dir.clone())
                             };
-                            self.start_torrent(id, metainfo, save_dir, options).await?;
+                            self.start_torrent(id, metainfo, save_dir, options)?;
                         } else if let Some(ref magnet_uri) = {
                             let downloads = self.downloads.read();
                             downloads
@@ -3103,7 +2953,7 @@ impl DownloadEngine {
                                     .map(|d| d.status.metadata.save_dir.clone())
                                     .unwrap_or_else(|| self.config.read().download_dir.clone())
                             };
-                            self.start_magnet(id, magnet, save_dir, options).await?;
+                            self.start_magnet(id, magnet, save_dir, options)?;
                         } else {
                             return Err(EngineError::Internal(
                                 "Torrent download has no handle and no stored data for recovery"
@@ -3120,6 +2970,10 @@ impl DownloadEngine {
                     )));
                 }
             }
+
+            // Without this the record still says `Paused` while the download
+            // waits for a slot, and a restart would not start it again.
+            self.persist_record(id).await;
 
             let _ = self.event_tx.send(DownloadEvent::Resumed { id });
         }
@@ -3138,6 +2992,8 @@ impl DownloadEngine {
         let mut torrent_files: Option<Vec<std::path::PathBuf>> = None;
         #[cfg(feature = "torrent")]
         let mut cached_torrent_data: Option<Vec<u8>> = None;
+        #[cfg(feature = "http")]
+        let mut partial_path: Option<std::path::PathBuf> = None;
         let (handle, save_path, recursive_group_id, pending_http) = {
             let mut downloads = self.downloads.write();
             let download = downloads
@@ -3163,6 +3019,23 @@ impl DownloadEngine {
                         .map(|info| info.files.iter().map(|f| f.path.clone()).collect())
                 });
                 cached_torrent_data = download.cached_torrent_data.clone();
+            }
+
+            // The partial file goes too, including one left by an earlier
+            // session that this download would have continued, but not one
+            // that another download of the same name is using.
+            #[cfg(feature = "http")]
+            if delete_files
+                && download.status.kind == DownloadKind::Http
+                && download.status.state != DownloadState::Completed
+            {
+                let path = download.partial_path();
+                let key = partial_path_key(&path);
+                let in_use = downloads
+                    .values()
+                    .filter_map(|other| other.owned_partial_path())
+                    .any(|other| partial_path_key(&other) == key);
+                partial_path = (!in_use).then_some(path);
             }
 
             let save_path = if delete_files {
@@ -3234,6 +3107,8 @@ impl DownloadEngine {
                     }
                     h.progress_task.abort();
                     h.task.abort();
+                    // Wait until it is really gone before deleting files.
+                    let _ = h.task.await;
                 }
             }
         }
@@ -3281,16 +3156,13 @@ impl DownloadEngine {
                 // HTTP: the final path is only ours once the download
                 // completed (the `.part` is renamed onto it). Before that an
                 // existing file or directory of the same name belongs to
-                // someone else and must survive; the `.part` is always ours.
+                // someone else and must survive.
                 if completed && path.is_file() {
                     tokio::fs::remove_file(&path).await.ok();
                 }
                 #[cfg(feature = "http")]
-                {
-                    let partial_path = crate::http::partial_path_for(&path);
-                    if partial_path.is_file() {
-                        tokio::fs::remove_file(&partial_path).await.ok();
-                    }
+                if let Some(partial_path) = partial_path.filter(|path| path.is_file()) {
+                    tokio::fs::remove_file(&partial_path).await.ok();
                 }
             }
         }
@@ -3656,7 +3528,15 @@ impl DownloadEngine {
         match kind {
             #[cfg(feature = "http")]
             DownloadKind::Http => {
-                let _ = total_size;
+                // Until completion the final name isn't ours; a file there
+                // says nothing about this download.
+                if state != DownloadState::Completed {
+                    return Ok(VerifyReport {
+                        valid: false,
+                        bad_pieces: 0,
+                        detail: "download has not completed".to_string(),
+                    });
+                }
                 if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
                     return Ok(VerifyReport {
                         valid: false,
@@ -3721,7 +3601,8 @@ impl DownloadEngine {
     /// to health:
     ///
     /// - **HTTP**: the corrupt file and any partial state are removed and
-    ///   the download restarts from zero.
+    ///   the download restarts from zero. (If the download never completed,
+    ///   a file that happens to have its final name is left alone.)
     /// - **Torrents**: reconstructs a worker and re-enters the priority queue.
     ///   Startup re-checks existing pieces so missing or corrupt data can be
     ///   fetched again, including after a finished task or engine restart.
@@ -3734,12 +3615,12 @@ impl DownloadEngine {
             return Ok(report);
         }
 
-        let (kind, state) = {
+        let kind = {
             let downloads = self.downloads.read();
             let download = downloads
                 .get(&id)
                 .ok_or_else(|| EngineError::NotFound(id.to_string()))?;
-            (download.status.kind, download.status.state.clone())
+            download.status.kind
         };
 
         match kind {
@@ -3747,28 +3628,25 @@ impl DownloadEngine {
             DownloadKind::Http => {
                 // Remove the bad file and all partial state, reset progress,
                 // then resume from zero.
-                let path = {
+                let (path, partial_path) = {
                     let mut downloads = self.downloads.write();
                     let download = downloads
                         .get_mut(&id)
                         .ok_or_else(|| EngineError::NotFound(id.to_string()))?;
+                    // A completed download owns the file at its final name
+                    // and no partial file; for any other it is the reverse.
+                    let partial_path = download.owned_partial_path();
+                    let path = (download.status.state == DownloadState::Completed)
+                        .then(|| download.final_path());
                     download.status.progress.completed_size = 0;
                     download.status.state = DownloadState::Paused;
                     download.status.completed_at = None;
                     download.cached_segments = None;
-                    download.status.metadata.save_dir.join(
-                        download
-                            .status
-                            .metadata
-                            .filename
-                            .as_deref()
-                            .unwrap_or(&download.status.metadata.name),
-                    )
+                    (path, partial_path)
                 };
-                tokio::fs::remove_file(&path).await.ok();
-                tokio::fs::remove_file(crate::http::partial_path_for(&path))
-                    .await
-                    .ok();
+                for file in [path, partial_path].into_iter().flatten() {
+                    tokio::fs::remove_file(&file).await.ok();
+                }
                 if let Some(ref storage) = self.storage {
                     storage.delete_segments(id).await.ok();
                 }
@@ -3779,7 +3657,7 @@ impl DownloadEngine {
                 // Completed/error tasks have exited; seeding tasks retain
                 // seeding state even when verification finds a bad piece.
                 // Restart through resume in every case to re-fetch bad data.
-                let _ = state;
+                self.ensure_no_running_twin(id)?;
                 self.update_state(id, DownloadState::Paused)?;
                 {
                     let mut downloads = self.downloads.write();
@@ -3877,14 +3755,6 @@ impl DownloadEngine {
                                         }
                                         _ => None,
                                     };
-                                    let final_path = download.status.metadata.save_dir.join(
-                                        download
-                                            .status
-                                            .metadata
-                                            .filename
-                                            .as_deref()
-                                            .unwrap_or("download"),
-                                    );
                                     if completed {
                                         let end = download
                                             .status
@@ -3892,13 +3762,13 @@ impl DownloadEngine {
                                             .total_size
                                             .unwrap_or(download.status.progress.completed_size);
                                         Source::HttpFile {
-                                            path: final_path,
+                                            path: download.final_path(),
                                             available_end: end,
                                             is_partial: false,
                                         }
                                     } else if let Some(sd) = segmented {
                                         Source::HttpFile {
-                                            path: crate::http::partial_path_for(sd.save_path()),
+                                            path: sd.part_path().to_path_buf(),
                                             available_end: sd.contiguous_available(),
                                             is_partial: true,
                                         }
@@ -3931,7 +3801,7 @@ impl DownloadEngine {
                                             })
                                             .unwrap_or(download.status.progress.completed_size);
                                         Source::HttpFile {
-                                            path: crate::http::partial_path_for(&final_path),
+                                            path: download.partial_path(),
                                             available_end,
                                             is_partial: true,
                                         }
@@ -4216,6 +4086,44 @@ impl DownloadEngine {
         self.downloads.read().get(&id).map(|d| d.status.priority)
     }
 
+    /// Position of a download in the wait queue: 1 is next to start.
+    ///
+    /// `None` if it is not waiting for a slot (running, paused, finished, or
+    /// unknown). The order follows priority, then arrival; it can change
+    /// whenever downloads are added, resumed, or re-prioritised.
+    pub fn queue_position(&self, id: DownloadId) -> Option<usize> {
+        self.priority_queue.queue_position(id)
+    }
+
+    /// Change a download's own speed limits, in bytes per second. `None` (or
+    /// zero) lifts the limit.
+    ///
+    /// Takes effect immediately, including on a running transfer, and is
+    /// remembered across pause/resume and restarts. The engine-wide limits
+    /// continue to apply on top. `upload` only matters for torrents.
+    pub async fn set_speed_limits(
+        &self,
+        id: DownloadId,
+        download: Option<u64>,
+        upload: Option<u64>,
+    ) -> Result<()> {
+        {
+            let mut downloads = self.downloads.write();
+            let entry = downloads
+                .get_mut(&id)
+                .ok_or_else(|| EngineError::NotFound(id.to_string()))?;
+            let options = entry.options.get_or_insert_with(DownloadOptions::default);
+            options.max_download_speed = download.filter(|limit| *limit > 0);
+            options.max_upload_speed = upload.filter(|limit| *limit > 0);
+            #[cfg(any(feature = "http", feature = "torrent"))]
+            entry.download_limiter.set_limit(download);
+            #[cfg(feature = "torrent")]
+            entry.upload_limiter.set_limit(upload);
+        }
+        self.persist_record(id).await;
+        Ok(())
+    }
+
     /// Get current bandwidth limits (accounting for schedule rules)
     pub fn get_bandwidth_limits(&self) -> BandwidthLimits {
         self.scheduler.read().get_limits()
@@ -4260,36 +4168,47 @@ impl DownloadEngine {
                 .collect()
         };
 
-        for handle in handles {
+        // All at once: each may take its full timeout (an unreachable tracker
+        // at worst), which must not add up over the number of downloads.
+        futures::future::join_all(handles.into_iter().map(|handle| async move {
             match handle {
                 #[cfg(feature = "http")]
                 DownloadHandle::Http(h) => {
                     h.cancel_token.cancel();
                     // Wait for task to finish (with timeout)
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h.task).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), h.task).await;
                 }
                 #[cfg(feature = "torrent")]
-                DownloadHandle::Torrent(h) => {
+                DownloadHandle::Torrent(mut h) => {
                     // Await stop() (bounded): it sets the shutdown flag,
                     // aborts discovery tasks, and announces "stopped" —
                     // dropping the future un-polled would run none of that.
-                    if tokio::time::timeout(std::time::Duration::from_secs(5), h.downloader.stop())
+                    if tokio::time::timeout(Duration::from_secs(5), h.downloader.stop())
                         .await
                         .is_err()
                     {
                         tracing::warn!("Torrent stop timed out during shutdown");
                     }
                     h.progress_task.abort();
-                    // Wait for task to finish (with timeout)
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), h.task).await;
+                    // The worker notices the flag by itself, unless it is
+                    // busy hashing a large file.
+                    if tokio::time::timeout(Duration::from_secs(5), &mut h.task)
+                        .await
+                        .is_err()
+                    {
+                        h.task.abort();
+                        let _ = h.task.await;
+                    }
                 }
             }
-        }
+        }))
+        .await;
 
         Ok(())
     }
 
     /// Helper to update download state
+    #[cfg(any(feature = "http", feature = "torrent"))]
     fn update_state(&self, id: DownloadId, new_state: DownloadState) -> Result<()> {
         let old_state = {
             let mut downloads = self.downloads.write();
@@ -4312,6 +4231,169 @@ impl DownloadEngine {
         self.emit_recursive_job_updates_for_child(id);
 
         Ok(())
+    }
+}
+
+impl DownloadEngine {
+    /// State change made by a download's *own worker*.
+    ///
+    /// Refused (returning `false`) unless the download is still queued or
+    /// active. The worker runs concurrently with pause, cancel, and the
+    /// recursive fail-fast; checking a cancel token first is not enough,
+    /// because the state can change between that check and the update. An
+    /// unconditional update then turned a `Paused` download back into
+    /// `Downloading` with nothing driving it.
+    #[cfg(any(feature = "http", feature = "torrent"))]
+    fn advance_state(&self, id: DownloadId, new_state: DownloadState) -> bool {
+        let old_state = {
+            let mut downloads = self.downloads.write();
+            let Some(download) = downloads.get_mut(&id) else {
+                return false;
+            };
+            let state = &mut download.status.state;
+            if !state.is_active() && *state != DownloadState::Queued {
+                return false;
+            }
+            std::mem::replace(state, new_state.clone())
+        };
+
+        let _ = self.event_tx.send(DownloadEvent::StateChanged {
+            id,
+            old_state,
+            new_state,
+        });
+        #[cfg(all(feature = "http", feature = "recursive-http"))]
+        self.emit_recursive_job_updates_for_child(id);
+        true
+    }
+
+    /// Record that a worker finished its download. `update` adjusts the
+    /// record together with the state change.
+    ///
+    /// Applies to a paused download too: by the time a worker reports
+    /// success the file is complete and in place, so `Paused` would be wrong
+    /// and a later resume would fetch everything again.
+    #[cfg(any(feature = "http", feature = "torrent"))]
+    fn mark_completed(&self, id: DownloadId, update: impl FnOnce(&mut ManagedDownload)) -> bool {
+        let old_state = {
+            let mut downloads = self.downloads.write();
+            let Some(download) = downloads.get_mut(&id) else {
+                return false;
+            };
+            if download.status.state.is_finished() {
+                return false;
+            }
+            update(download);
+            download.status.completed_at = Some(Utc::now());
+            std::mem::replace(&mut download.status.state, DownloadState::Completed)
+        };
+        let _ = self.event_tx.send(DownloadEvent::StateChanged {
+            id,
+            old_state,
+            new_state: DownloadState::Completed,
+        });
+        true
+    }
+
+    /// Record that a worker gave up with `error`, and announce it. Returns
+    /// `false`, changing nothing, if the download was paused, cancelled, or
+    /// failed by something else first.
+    #[cfg(any(feature = "http", feature = "torrent"))]
+    async fn fail_download(&self, id: DownloadId, error: &EngineError) -> bool {
+        let message = error.to_string();
+        let retryable = error.is_retryable();
+        let failed = self.advance_state(
+            id,
+            DownloadState::Error {
+                kind: format!("{:?}", error),
+                message: message.clone(),
+                retryable,
+            },
+        );
+        if failed {
+            self.persist_record(id).await;
+            let _ = self.event_tx.send(DownloadEvent::Failed {
+                id,
+                error: message,
+                retryable,
+            });
+        }
+        failed
+    }
+
+    /// Settle where an HTTP download writes until it is complete.
+    ///
+    /// Called by the worker once the final path is known. Normally that is
+    /// `<name>.part`, but two unfinished downloads can have the same name
+    /// (`download.php` twice, say); the second one then gets a numbered
+    /// partial file instead of writing into the first one's. The *final*
+    /// name is not affected; the
+    /// [`FileConflictPolicy`](crate::FileConflictPolicy) decides about that
+    /// when the download finishes.
+    ///
+    /// Also records the name in the download's metadata when the server
+    /// chose it, so pause, cancel, and streaming find the right file.
+    #[cfg(feature = "http")]
+    async fn claim_part_path(
+        &self,
+        id: DownloadId,
+        save_path: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf> {
+        use crate::http::{numbered_sibling, partial_path_for};
+
+        let part_path = {
+            let mut downloads = self.downloads.write();
+            let current = match downloads.get(&id) {
+                Some(download) if download.final_path() == save_path => download.part_path.clone(),
+                Some(_) => None,
+                // Cancelled: the file may belong to somebody else by now.
+                None => return Err(EngineError::Shutdown),
+            };
+            let part_path = match current {
+                Some(claimed) => claimed,
+                None => {
+                    let taken: std::collections::HashSet<String> = downloads
+                        .iter()
+                        .filter(|(other, _)| **other != id)
+                        .filter_map(|(_, download)| download.owned_partial_path())
+                        .map(|path| partial_path_key(&path))
+                        .collect();
+                    let mut candidate = partial_path_for(&save_path);
+                    let mut n = 0;
+                    // A numbered file nobody claims is a stray; unlike the
+                    // default name it is never continued.
+                    while taken.contains(&partial_path_key(&candidate))
+                        || (n > 0 && candidate.exists())
+                    {
+                        n += 1;
+                        candidate = partial_path_for(&numbered_sibling(&save_path, n));
+                    }
+                    candidate
+                }
+            };
+
+            let Some(download) = downloads.get_mut(&id) else {
+                return Err(EngineError::Shutdown);
+            };
+            let metadata = &mut download.status.metadata;
+            if metadata.filename.is_none() {
+                if let Ok(name) = save_path.strip_prefix(&metadata.save_dir) {
+                    let name = name.to_string_lossy().to_string();
+                    metadata.name = name.clone();
+                    metadata.filename = Some(name);
+                }
+            }
+            if download.part_path.as_ref() == Some(&part_path) {
+                return Ok(part_path);
+            }
+            download.part_path = Some(part_path.clone());
+            part_path
+        };
+
+        // Persisted before the first byte is written: after a crash the
+        // record must point at the right file.
+        self.persist_record(id).await;
+        Ok(part_path)
     }
 }
 

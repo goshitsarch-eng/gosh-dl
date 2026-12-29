@@ -2,7 +2,7 @@
 
 A native Rust download engine supporting HTTP/HTTPS and BitTorrent protocols.
 
-Current implementation reference: **0.7.0**, requiring Rust **1.89+**.
+Current implementation reference: **0.8.0**, requiring Rust **1.89+**.
 See [ROLLOUT.md](ROLLOUT.md) for validation scope and remaining feature limits.
 
 ---
@@ -203,6 +203,15 @@ impl DownloadEngine {
     // Priority
     pub fn set_priority(&self, id: DownloadId, priority: DownloadPriority) -> Result<()>;
     pub fn get_priority(&self, id: DownloadId) -> Option<DownloadPriority>;
+    pub fn queue_position(&self, id: DownloadId) -> Option<usize>;
+
+    // Per-download speed limits, effective on running transfers
+    pub async fn set_speed_limits(
+        &self,
+        id: DownloadId,
+        download: Option<u64>,
+        upload: Option<u64>,
+    ) -> Result<()>;
 
     // Status
     pub fn status(&self, id: DownloadId) -> Option<DownloadStatus>;
@@ -517,7 +526,8 @@ pub fn calculate_segment_count(total_size: u64, max_connections: usize, min_segm
 The engine selects an explicit filename first, then the final URL path segment
 when present. Content-Disposition is used only if neither has selected a name.
 Server filename detection therefore does not override an existing URL-derived
-engine filename. Relative subpaths are supported; parent traversal and absolute
+engine filename, unless `DownloadOptions::prefer_server_filename` reverses the
+last two. Relative subpaths are supported; parent traversal and absolute
 paths are rejected.
 
 The probe's validators are published back to the engine and persisted, so the
@@ -1302,7 +1312,7 @@ pub struct HttpConfig {
     pub retry_delay_ms: u64,                    // Default: 1000
     pub max_retry_delay_ms: u64,                // Default: 30000
     pub accept_invalid_certs: bool,             // Default: false
-    pub proxy_url: Option<String>,              // HTTP/HTTPS/SOCKS5
+    pub proxy_url: Option<String>,              // HTTP/HTTPS/SOCKS4/SOCKS5
 }
 ```
 
@@ -1337,6 +1347,44 @@ pub enum AllocationMode {
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
+
+## Lifecycle audit (0.8.0)
+
+See the 0.8.0 changelog entry for the full list. Behavioural rules added:
+
+- **State ownership.** A worker moves its download forward with
+  `advance_state`, which is refused unless the download is still queued or
+  active, so it cannot overwrite a concurrent pause, cancel, or fail-fast.
+  Completion is the exception: once the file is in place, `Completed` replaces
+  `Paused`.
+- **Partial files are claimed.** Once the final path is known and before the
+  first byte is written, the worker claims a partial file
+  (`claim_part_path`): `<name>.part`, or the first free numbered sibling if
+  another unfinished download holds that one. The claim is persisted in the
+  runtime metadata, and `cancel`, `repair`, and `open_reader` act on it.
+- **Finishing.** The order is: verify checksum on the `.part`, check for
+  cancellation, rename. A mismatch discards the partial data.
+- **Resuming.** Transient probe failures are retried, and a resumable partial
+  file is never given up because of one. Saved segments are restored only
+  onto a file of exactly the full length: segmented downloads allocate it up
+  front, so a shorter file was written by a single-connection attempt and is
+  not what the segments describe.
+- **Mirrors.** A permanent error from a mirror drops that mirror; only the
+  primary URL's permanent errors fail a segmented download.
+- **Redirect scope.** The recursive scope of a request is enforced by the
+  client's redirect policy (through a task-local), before the next request is
+  sent, not by inspecting the final URL.
+- **Torrent slots.** `run_torrent` is the one worker for `.torrent` files and
+  magnets. It gives its queue permit back when seeding starts.
+- **Stopping torrents.** Only reaching the seed ratio completes a torrent.
+  `shutdown()` stops all downloads concurrently and announces `stopped` only
+  for torrents that had announced `started`.
+- **Announces** never block the peer loop.
+- **Magnets.** The torrent assembled from fetched metadata contains the
+  magnet's `tr` and `ws` parameters as `announce-list` and `url-list`; the
+  info dict is copied byte for byte.
+- **HTTP settings.** `HttpConfig::apply_to` puts proxy and TLS settings on
+  every reqwest client the crate builds.
 
 ## Deep-dive audit (0.7.0)
 

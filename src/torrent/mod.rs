@@ -139,6 +139,8 @@ pub struct TorrentConfig {
     pub utp_config: UtpConfig,
     /// File preallocation strategy applied before the download starts
     pub allocation_mode: crate::config::AllocationMode,
+    /// Proxy and TLS settings for HTTP(S) trackers and web seeds
+    pub http: crate::config::HttpConfig,
 }
 
 impl Default for TorrentConfig {
@@ -168,6 +170,7 @@ impl Default for TorrentConfig {
             enable_utp: false,
             enable_endgame: true,
             allocation_mode: crate::config::AllocationMode::None,
+            http: crate::config::HttpConfig::default(),
             utp_config: UtpConfig::default(),
         }
     }
@@ -278,6 +281,15 @@ pub struct TorrentDownloader {
     /// completed the handshake; `max_peers` only counts handshaken peers, so
     /// without this a flood of idle connections could exhaust descriptors.
     inbound_handshakes: Arc<Semaphore>,
+    /// Signalled when the torrent enters `Seeding`.
+    seeding_notify: tokio::sync::Notify,
+    /// Signalled when the first peer addresses are learned, so they are
+    /// dialed right away instead of on the next connect tick.
+    new_peers_notify: tokio::sync::Notify,
+    /// Seeding ended because its goal (the seed ratio) was reached.
+    seeding_finished: AtomicBool,
+    /// A `started` announce has gone out, so trackers know about us.
+    announced: AtomicBool,
 }
 
 /// Maximum inbound connections waiting for their BitTorrent handshake.
@@ -365,7 +377,7 @@ impl TorrentDownloader {
             save_dir,
             config: config.clone(),
             piece_manager: RwLock::new(Some(piece_manager)),
-            tracker_client: TrackerClient::new()?,
+            tracker_client: TrackerClient::with_http_config(&config.http)?,
             state: RwLock::new(TorrentState::Checking),
             peers: RwLock::new(HashMap::new()),
             known_peers: RwLock::new(HashSet::new()),
@@ -403,6 +415,10 @@ impl TorrentDownloader {
             inbound_tasks: RwLock::new(Vec::new()),
             peer_tasks: Arc::new(RwLock::new(HashMap::new())),
             inbound_handshakes: Arc::new(Semaphore::new(MAX_PENDING_INBOUND_HANDSHAKES)),
+            seeding_notify: tokio::sync::Notify::new(),
+            new_peers_notify: tokio::sync::Notify::new(),
+            seeding_finished: AtomicBool::new(false),
+            announced: AtomicBool::new(false),
         })
     }
 
@@ -424,7 +440,7 @@ impl TorrentDownloader {
             save_dir,
             config: config.clone(),
             piece_manager: RwLock::new(None),
-            tracker_client: TrackerClient::new()?,
+            tracker_client: TrackerClient::with_http_config(&config.http)?,
             state: RwLock::new(TorrentState::Metadata),
             peers: RwLock::new(HashMap::new()),
             known_peers: RwLock::new(HashSet::new()),
@@ -462,6 +478,10 @@ impl TorrentDownloader {
             inbound_tasks: RwLock::new(Vec::new()),
             peer_tasks: Arc::new(RwLock::new(HashMap::new())),
             inbound_handshakes: Arc::new(Semaphore::new(MAX_PENDING_INBOUND_HANDSHAKES)),
+            seeding_notify: tokio::sync::Notify::new(),
+            new_peers_notify: tokio::sync::Notify::new(),
+            seeding_finished: AtomicBool::new(false),
+            announced: AtomicBool::new(false),
         })
     }
 
@@ -673,7 +693,7 @@ impl TorrentDownloader {
             );
 
             if pm.is_complete() {
-                *self.state.write() = TorrentState::Seeding;
+                self.enter_seeding();
             } else {
                 *self.state.write() = TorrentState::Downloading;
             }
@@ -745,14 +765,15 @@ impl TorrentDownloader {
             }
         }
 
-        // Announce to trackers
-        self.announce_to_trackers(AnnounceEvent::Started).await?;
-
-        // Spawn periodic tracker re-announce: without it the tracker drops
-        // this client from the swarm after one interval.
+        // Announce to trackers, then keep re-announcing: without that the
+        // tracker drops this client from the swarm after one interval. All
+        // in the background: peers found by a fast tracker are dialed while
+        // a dead one is still timing out.
         {
             let dl = Arc::clone(&self);
             let handle = tokio::spawn(async move {
+                dl.announced.store(true, Ordering::SeqCst);
+                let _ = dl.announce_to_trackers(AnnounceEvent::Started).await;
                 if let Err(e) = dl.run_tracker_reannounce().await {
                     tracing::debug!("Tracker re-announce loop ended with error: {}", e);
                 }
@@ -824,6 +845,7 @@ impl TorrentDownloader {
             max_connections: engine_webseed_config.max_connections,
             request_timeout: Duration::from_secs(engine_webseed_config.timeout_seconds),
             max_failures: engine_webseed_config.max_failures,
+            http: self.config.http.clone(),
             ..WebSeedConfig::default()
         };
         let (manager, mut event_rx) =
@@ -999,6 +1021,47 @@ impl TorrentDownloader {
         Ok(())
     }
 
+    /// Add the magnet link's trackers and web seeds to the bare
+    /// `d4:info...e` torrent that a metadata exchange yields.
+    ///
+    /// Without them a magnet stopped announcing the moment its metadata
+    /// arrived, and once it was restarted from the stored torrent data
+    /// (pause/resume, engine restart) it had no way to find a peer.
+    fn with_magnet_sources(&self, raw: Vec<u8>) -> Vec<u8> {
+        let Some(magnet) = &self.magnet else {
+            return raw;
+        };
+        let Some(info) = raw.strip_prefix(b"d").and_then(|r| r.strip_suffix(b"e")) else {
+            return raw;
+        };
+        let string = |out: &mut Vec<u8>, value: &str| {
+            out.extend_from_slice(format!("{}:{}", value.len(), value).as_bytes());
+        };
+
+        // Keys in sorted order; the info dict is copied verbatim so that the
+        // info-hash cannot change.
+        let mut out = b"d".to_vec();
+        if !magnet.trackers.is_empty() {
+            out.extend_from_slice(b"13:announce-listl");
+            for tracker in &magnet.trackers {
+                out.push(b'l');
+                string(&mut out, tracker);
+                out.push(b'e');
+            }
+            out.push(b'e');
+        }
+        out.extend_from_slice(info);
+        if !magnet.web_seeds.is_empty() {
+            out.extend_from_slice(b"8:url-listl");
+            for seed in &magnet.web_seeds {
+                string(&mut out, seed);
+            }
+            out.push(b'e');
+        }
+        out.push(b'e');
+        out
+    }
+
     /// Get tracker URLs
     fn get_tracker_urls(&self) -> Vec<String> {
         if let Some(ref metainfo) = *self.metainfo.read() {
@@ -1008,6 +1071,23 @@ impl TorrentDownloader {
         } else {
             Vec::new()
         }
+    }
+
+    fn enter_seeding(&self) {
+        *self.state.write() = TorrentState::Seeding;
+        self.seeding_notify.notify_one();
+    }
+
+    /// Resolves once all wanted data is complete and seeding has started
+    /// (immediately, if that already happened and nobody was waiting).
+    pub(crate) async fn seeding_started(&self) {
+        self.seeding_notify.notified().await;
+    }
+
+    /// Whether [`run_peer_loop`](Self::run_peer_loop) ended because the seed
+    /// ratio was reached, as opposed to being stopped from outside.
+    pub fn seeding_finished(&self) -> bool {
+        self.seeding_finished.load(Ordering::SeqCst)
     }
 
     /// Pause the download
@@ -1261,7 +1341,7 @@ impl TorrentDownloader {
             let pm_guard = self.piece_manager.read();
             if let Some(ref pm) = *pm_guard {
                 if pm.is_complete() {
-                    *self.state.write() = TorrentState::Seeding;
+                    self.enter_seeding();
                 } else {
                     *self.state.write() = TorrentState::Downloading;
                 }
@@ -1274,8 +1354,11 @@ impl TorrentDownloader {
         *self.state.write() = TorrentState::Stopped;
         self.halt_tasks();
 
-        // Announce stopped
-        self.announce_to_trackers(AnnounceEvent::Stopped).await?;
+        // Announce stopped, unless the trackers never heard of us (a torrent
+        // that was still waiting for its turn).
+        if self.announced.swap(false, Ordering::SeqCst) {
+            self.announce_to_trackers(AnnounceEvent::Stopped).await?;
+        }
 
         Ok(())
     }
@@ -1315,6 +1398,10 @@ impl TorrentDownloader {
         for (_, handle) in self.peer_tasks.write().drain() {
             handle.abort();
         }
+
+        // Release the UDP port: a paused torrent keeps this object around,
+        // and the worker that replaces it on resume binds the same port.
+        *self.utp_mux.write() = None;
     }
 
     /// Check if download is complete
@@ -1353,6 +1440,7 @@ impl TorrentDownloader {
     pub fn add_known_peers(&self, peers: impl IntoIterator<Item = SocketAddr>) {
         let mut known = self.known_peers.write();
         let mut pruned = false;
+        let mut learned = false;
         for peer in peers {
             if known.len() >= MAX_KNOWN_PEERS && !known.contains(&peer) {
                 if !pruned {
@@ -1371,7 +1459,14 @@ impl TorrentDownloader {
                     continue;
                 }
             }
-            known.insert(peer);
+            learned |= known.insert(peer);
+        }
+        drop(known);
+        // Only hurry while there is nobody to talk to. Otherwise a peer
+        // could make us dial addresses of its choosing as fast as it sends
+        // them.
+        if learned && self.peer_tasks.read().is_empty() {
+            self.new_peers_notify.notify_one();
         }
     }
 
@@ -1415,6 +1510,12 @@ impl TorrentDownloader {
         let mut fatal_error: Option<EngineError> = None;
 
         loop {
+            let connect_due = async {
+                tokio::select! {
+                    _ = connect_interval.tick() => {}
+                    _ = self.new_peers_notify.notified() => {}
+                }
+            };
             tokio::select! {
                 _ = tick_interval.tick() => {
                     // Check for shutdown
@@ -1475,7 +1576,7 @@ impl TorrentDownloader {
                     }
                 }
 
-                _ = connect_interval.tick() => {
+                _ = connect_due => {
                     // Don't dial new peers while paused or stopped — a paused
                     // torrent churning through handshakes wastes everyone's
                     // sockets.
@@ -1512,9 +1613,13 @@ impl TorrentDownloader {
             if is_complete {
                 let current_state = *self.state.read();
                 if current_state != TorrentState::Seeding {
-                    *self.state.write() = TorrentState::Seeding;
-                    // Announce completion
-                    let _ = self.announce_to_trackers(AnnounceEvent::Completed).await;
+                    self.enter_seeding();
+                    // Announce completion, without holding up this loop for
+                    // however long a dead tracker takes to time out.
+                    let dl = Arc::clone(&self);
+                    self.discovery_tasks.write().push(tokio::spawn(async move {
+                        let _ = dl.announce_to_trackers(AnnounceEvent::Completed).await;
+                    }));
                     tracing::info!("Download complete for {}", self.name());
                 }
 
@@ -1554,9 +1659,11 @@ impl TorrentDownloader {
                                 target_ratio,
                                 self.name()
                             );
-                            *self.state.write() = TorrentState::Stopped;
-                            // Announce stopped
-                            let _ = self.announce_to_trackers(AnnounceEvent::Stopped).await;
+                            self.seeding_finished.store(true, Ordering::SeqCst);
+                            // Stop serving, listening, and discovering, then
+                            // announce stopped (bounded: an unreachable
+                            // tracker must not keep the torrent "seeding").
+                            let _ = tokio::time::timeout(Duration::from_secs(5), self.stop()).await;
                             break;
                         }
                     }
@@ -2287,8 +2394,17 @@ impl TorrentDownloader {
                                         if let Ok(complete) = fetcher.process_message(msg).await {
                                             if complete {
                                                 // Metadata complete! Initialize piece manager
-                                                if let Ok(Some(metainfo)) =
-                                                    fetcher.parse_metainfo().await
+                                                // The info dict alone knows no trackers
+                                                // or web seeds; carry over the magnet's.
+                                                let raw_bytes = fetcher
+                                                    .raw_torrent_bytes()
+                                                    .await
+                                                    .map(|raw| downloader.with_magnet_sources(raw));
+                                                if let Some((raw_bytes, metainfo)) = raw_bytes
+                                                    .and_then(|raw| {
+                                                        let parsed = Metainfo::parse(&raw).ok()?;
+                                                        Some((raw, parsed))
+                                                    })
                                                 {
                                                     tracing::info!(
                                                         "Metadata received for {}",
@@ -2325,20 +2441,19 @@ impl TorrentDownloader {
                                                         Some(pm.clone());
 
                                                     // Store raw torrent bytes for crash recovery
-                                                    if let Some(raw_bytes) =
-                                                        fetcher.raw_torrent_bytes().await
-                                                    {
-                                                        *downloader.raw_torrent_data.write() =
-                                                            Some(raw_bytes);
-                                                    }
+                                                    *downloader.raw_torrent_data.write() =
+                                                        Some(raw_bytes);
 
                                                     // Set final state based on completion
                                                     if pm.is_complete() {
-                                                        *downloader.state.write() =
-                                                            TorrentState::Seeding;
+                                                        downloader.enter_seeding();
                                                     } else {
                                                         *downloader.state.write() =
                                                             TorrentState::Downloading;
+                                                        // start() had no metainfo to
+                                                        // look for web seeds in.
+                                                        #[cfg(feature = "http")]
+                                                        downloader.start_webseeds().await;
                                                     }
                                                 }
                                             } else {
@@ -2706,7 +2821,8 @@ impl TorrentDownloader {
             }
 
             let state = *self.state.read();
-            if state == TorrentState::Stopped {
+            // A magnet can turn out to be private once its metadata arrives.
+            if state == TorrentState::Stopped || !self.dht_enabled() {
                 break;
             }
 
@@ -2780,7 +2896,7 @@ impl TorrentDownloader {
             }
 
             let state = *self.state.read();
-            if state == TorrentState::Stopped {
+            if state == TorrentState::Stopped || !self.lpd_enabled() {
                 break;
             }
 

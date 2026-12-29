@@ -52,8 +52,7 @@ the packet-loss test or the release gate.
 
 | Priority | Area | Remaining work |
 | --- | --- | --- |
-| Before relying on server-selected filenames | Engine filename precedence | The engine's explicit/URL-derived filename takes precedence over Content-Disposition. Set `DownloadOptions::filename` when a deterministic name is required; automatic server-name preference would need a separate behaviour change. |
-| Before broad network rollout | DHT, PEX, LPD, encryption, trackers and proxies | Run interoperability and long-duration tests with representative real servers/clients. DHT network tests are intentionally ignored locally; proxy coverage is still missing. Fixture tests do not prove every real-world combination. |
+| Before broad network rollout | DHT, PEX, LPD, encryption, trackers and proxies | Run interoperability and long-duration tests with representative real servers/clients. DHT network tests are intentionally ignored locally; proxies are covered by minimal local SOCKS5 and HTTP fixtures only. Fixture tests do not prove every real-world combination. |
 | Before depending on inbound encryption | MSE responder | Inbound MSE remains unimplemented. Outgoing encryption is implemented; inbound peers are plaintext-only under compatible policies. |
 | Before depending on IPv6-only trackerless discovery | DHT IPv6 | Remains dependent on upstream `mainline` support. |
 | Before using Metalink as a complete RFC implementation | Metalink subsets | Torrent `metaurl`, piece hashes, and unsupported whole-file hash algorithms remain ignored; declared size is parsed but not an independent download integrity constraint. Supply a supported whole-file checksum. |
@@ -63,6 +62,24 @@ the packet-loss test or the release gate.
 The 0.6.1 patch addresses the reproducible failures above. It does not claim
 that every optional feature is production-proven, and it is not a 1.0 API
 stability declaration.
+
+## 0.8.0 lifecycle audit
+
+This pass went after the gaps listed under 0.7.0: what happens to files and
+states when downloads overlap, are paused, retried, or shut down, plus the
+two areas skimmed last time (uTP and the recursive crawler). See the 0.8.0
+changelog entry, `tests/lifecycle_regressions.rs`, and
+`tests/lifecycle_torrent_regressions.rs`; every test in those two files was
+confirmed to fail against 0.7.0. Closed from the 0.7.0 list: downloads
+sharing one `.part`, duplicate torrents, seeding torrents holding their slot,
+and server-chosen names unknown until completion; from the 0.6.4 list: web
+seeds (and, contrary to the README, trackers) ignoring the proxy settings.
+
+Remaining validation gaps after 0.8.0: each torrent still opens its own DHT,
+LPD, and uTP sockets; UDP/WebSocket trackers, DHT, LPD, and peers do not use
+the proxy; failing over to another mirror restarts a download from zero
+unless the servers send matching validators; and the repository has no CI at
+the moment, so this release was tested on Linux only.
 
 ## 0.7.0 deep-dive audit
 

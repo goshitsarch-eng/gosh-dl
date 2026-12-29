@@ -253,17 +253,24 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 
 // Implement From traits for common error types
 
+impl StorageErrorKind {
+    /// Classify an I/O error.
+    pub(crate) fn from_io(err: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match err.kind() {
+            ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::AlreadyExists => Self::AlreadyExists,
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::DiskFull,
+            _ => Self::Io,
+        }
+    }
+}
+
 impl From<std::io::Error> for EngineError {
     fn from(err: std::io::Error) -> Self {
-        use std::io::ErrorKind;
-        let kind = match err.kind() {
-            ErrorKind::NotFound => StorageErrorKind::NotFound,
-            ErrorKind::PermissionDenied => StorageErrorKind::PermissionDenied,
-            ErrorKind::AlreadyExists => StorageErrorKind::AlreadyExists,
-            _ => StorageErrorKind::Io,
-        };
         Self::Storage {
-            kind,
+            kind: StorageErrorKind::from_io(&err),
             path: PathBuf::new(),
             message: err.to_string(),
         }
@@ -309,6 +316,14 @@ impl From<reqwest::Error> for EngineError {
                 _ => NetworkErrorKind::ConnectionRefused,
             }
         } else if err.is_redirect() {
+            // Refused by our own policy: the request was at fault, not the
+            // network, and repeating it elsewhere won't help.
+            #[cfg(all(feature = "http", feature = "recursive-http"))]
+            if let Some(escaped) = std::error::Error::source(&err)
+                .and_then(|source| source.downcast_ref::<crate::http::crawl::RedirectEscaped>())
+            {
+                return Self::invalid_input("url", escaped.to_string());
+            }
             NetworkErrorKind::TooManyRedirects
         } else if err.is_body() || err.is_decode() {
             // Stream interrupted during body transfer — retryable
@@ -398,6 +413,31 @@ impl From<EngineError> for crate::protocol::ProtocolError {
             },
             EngineError::Database(msg) => ProtocolError::Storage { message: msg },
             EngineError::Internal(msg) => ProtocolError::Internal { message: msg },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_reported_as_such() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            let err = EngineError::from(std::io::Error::from(kind));
+            assert!(
+                matches!(
+                    err,
+                    EngineError::Storage {
+                        kind: StorageErrorKind::DiskFull,
+                        ..
+                    }
+                ),
+                "{kind:?} became {err:?}"
+            );
+            // Trying again right away cannot help.
+            assert!(!err.is_retryable());
         }
     }
 }

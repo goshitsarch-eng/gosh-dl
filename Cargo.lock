@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "gosh-dl"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",

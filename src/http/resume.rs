@@ -91,10 +91,10 @@ pub async fn check_resume(
         client.get(url).header("User-Agent", user_agent),
     )
     .await
-    .map_err(|e| {
+    .map_err(|failure| {
         EngineError::protocol(
             ProtocolErrorKind::InvalidResponse,
-            format!("Capability probe failed: {}", e),
+            format!("Capability probe failed: {}", failure.error),
         )
     })?;
 

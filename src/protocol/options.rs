@@ -104,6 +104,13 @@ pub struct DownloadOptions {
     pub save_dir: Option<PathBuf>,
     /// Output filename
     pub filename: Option<String>,
+    /// When `filename` is not set, prefer the name the server suggests in
+    /// its `Content-Disposition` header over the last segment of the URL
+    /// (HTTP only). Useful for links like `/download.php?id=7`. The URL is
+    /// still the fallback; `metadata.filename` is `None` until the server
+    /// has answered.
+    #[serde(default)]
+    pub prefer_server_filename: bool,
     /// Custom user agent
     pub user_agent: Option<String>,
     /// Referer header
@@ -151,6 +158,12 @@ impl DownloadOptions {
     /// Set the output filename
     pub fn filename(mut self, name: impl Into<String>) -> Self {
         self.filename = Some(name.into());
+        self
+    }
+
+    /// Prefer the server's `Content-Disposition` name over the URL's
+    pub fn prefer_server_filename(mut self, prefer: bool) -> Self {
+        self.prefer_server_filename = prefer;
         self
     }
 

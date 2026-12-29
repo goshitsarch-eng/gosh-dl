@@ -7,6 +7,167 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+An audit of what happens to files and states when downloads overlap, are
+paused, retried, repaired, or shut down, and of the recursive crawler,
+Metalink, and uTP code that 0.7.0 only skimmed. The defects below are covered
+by new tests in `tests/lifecycle_regressions.rs`,
+`tests/lifecycle_torrent_regressions.rs`, and the affected modules; every
+integration test in the first two was confirmed to fail against 0.7.0.
+
+### Upgrading
+- `add_torrent` / `add_magnet` now fail with `EngineError::AlreadyExists` if
+  the same torrent is already in the list, unfinished, with the same
+  `save_dir`.
+- Seeding torrents no longer count towards `max_concurrent_downloads`, so more
+  torrents can be active at the same time than before.
+- `torrent::TorrentConfig` and `torrent::WebSeedConfig` have a new `http`
+  field, and `DownloadOptions` a new `prefer_server_filename` field. Code that
+  builds these with `..Default::default()` is not affected.
+- A failed segmented download now reports the underlying error (`DiskFull`,
+  `HttpStatus(403)`, ...) instead of always `ConnectionReset` or `Other`.
+- uTP selective ACKs now follow BEP 29, which 0.7.0 and older do not. A uTP
+  connection between an old and a new version misreads them when packets are
+  lost and can stall; connections to other clients improve.
+
+### Security
+- A redirect leading out of a recursive job's scope was followed first and
+  rejected afterwards. The other host had by then received the request with
+  all custom headers, such as an API key, which `same_host_only` promises
+  never happens. Such redirects are now refused before anything is sent, in
+  discovery and in child downloads.
+- HTTP(S) trackers and web seeds ignored `HttpConfig::proxy_url` and
+  `accept_invalid_certs`. The README claimed trackers used the proxy, so
+  announces exposed the address of users who relied on it. Both now use these
+  settings. UDP and WebSocket trackers, DHT, LPD, and peers still connect
+  directly; the documentation says so.
+- Parsing a hostile directory page took time quadratic in its nesting depth
+  or attribute count (9 s for 80 KB in a debug build) on a runtime thread, and
+  short links on a page with a very long URL could multiply into a manifest of
+  hundreds of megabytes. Link extraction is linear now and such pages are
+  skipped.
+
+### Added
+- `DownloadEngine::set_speed_limits(id, download, upload)` changes a
+  download's own limits while it runs; the change is persisted.
+- `DownloadEngine::queue_position(id)`.
+- `DownloadOptions::prefer_server_filename` prefers the server's
+  `Content-Disposition` name over the last segment of the URL, for links like
+  `/download.php?id=7`.
+- `Retry-After` (seconds or HTTP date) is honoured when retrying `408`, `429`,
+  and `5xx` responses, up to `max_retry_delay_ms`.
+- SOCKS4 and SOCKS5 proxies. `proxy_url` was documented to accept them, but
+  the crate was built without support and every request failed.
+
+### Fixed
+
+#### HTTP downloads
+- Two unfinished downloads with the same output name wrote to the same
+  `.part` file and corrupted each other. Each now has its own.
+- Saved segment progress was applied to any existing `.part` file. If a
+  single-connection attempt had started the file over in between, the result
+  was a "completed" file with zeros in it.
+- A segmented download was renamed to its final name before its checksum was
+  verified, so a corrupt transfer replaced a good file of that name. It is
+  verified first, and a mismatch discards the data so that a retry can
+  succeed.
+- A server error or dropped connection while probing, for instance a passing
+  `503`, was taken for "no range support": new downloads were reduced to one
+  connection, and resumed ones threw their progress away. Probes are retried,
+  and a resumable `.part` file is kept.
+- `429` and `408` on a segment failed the whole download at once.
+- A permanent error from one mirror (say, a `404`) failed a segmented download
+  that the primary URL could have completed.
+- `repair()` on a download that had never completed deleted an unrelated file
+  with its final name, and `verify()` judged that file.
+- A name taken from `Content-Disposition` was unknown to the engine until the
+  download completed, so `cancel(id, true)` left the `.part` file behind.
+- `Content-Disposition` parsing: `filename*` now wins over `filename`;
+  parameter names are case-insensitive; quoted names may contain `;` and
+  escaped quotes; non-ASCII bytes no longer discard the header; directories in
+  the name are dropped instead of failing the download.
+- A full disk is reported as `DiskFull`, which is not retried, rather than
+  `Io`.
+
+#### Lifecycle
+- A `pause()` just as a download left the queue could be overwritten by its
+  worker, leaving it `Downloading` for good with nothing behind it.
+- A download resumed into the queue was still stored as `Paused` and did not
+  start after a restart.
+- `set_priority()` right after adding a download could be ignored.
+- `shutdown()` took up to 5 to 10 seconds per torrent, one after the other. It
+  stops all downloads at the same time now.
+
+#### Torrents
+- Seeding torrents kept their concurrency slot, so `max_concurrent_downloads`
+  of them blocked the queue indefinitely.
+- Shutting down while seeding stored the torrent as `Completed`, which cannot
+  be resumed, so it never seeded again.
+- Adding the same torrent twice started two workers on the same files.
+- A magnet lost its trackers once its metadata had arrived: it stopped
+  announcing, and after a restart it found no peers. Its web seeds (`ws=`)
+  were never used.
+- The first announce had to finish before any peer was contacted, so one dead
+  tracker delayed the start by tens of seconds.
+- Trackers and the listening port stayed in use after the seed ratio was
+  reached, and a paused torrent kept its uTP port.
+- DHT and LPD lookups went on after a magnet's metadata turned out to be that
+  of a private torrent.
+
+#### uTP
+- Selective ACKs were written and read with the bits of each byte reversed, so
+  other clients were told that the wrong packets had arrived.
+- A dropped connection discarded data and the closing packet still in flight.
+  It now stays for up to 10 seconds until the peer has acknowledged them, and
+  tells the peer that it is gone.
+- Congestion control took a long-lasting queue for the normal delay after 13
+  samples and never yielded to other traffic. It also misread "no measurement
+  yet" and delays that wrap around zero.
+- A full receive window was never announced as open again once the application
+  had caught up, which stalled the transfer until a retransmission. Data was
+  sent beyond the peer's window, and one missing packet could be refused for
+  good when out-of-order data filled the window.
+- A retransmitted handshake answered with a sequence number that made the peer
+  skip data already sent.
+- A reset for one connection could end a neighboring one, a new connection
+  could take over the ID of a live one, and one failed datagram could stop the
+  UDP socket for every connection.
+- The retransmission timeout kept doubling over separate losses instead of
+  only consecutive ones. With one in nine packets dropped, a 128 KiB transfer
+  now takes 1.2 s at worst instead of 6 s.
+- The 30-second limit on a stalled write never expired.
+- Writing after `shutdown()` reported success for data that was never
+  delivered. It is an error now.
+
+#### Recursive HTTP
+- A root such as `/pub` that redirects to `/pub/` used its parent as the
+  scope, so "Parent Directory" links mirrored the whole host. The manifest's
+  `root_url` and relative paths are now those of the directory.
+- Credentials in the root URL (`user:pass@`) were lost after the first page.
+- Links whose percent-encoding differs from the root's were treated as out of
+  scope; two spellings of one URL aborted the discovery as a collision; an
+  unencoded `allowed_prefix` never matched.
+- One link that cannot be mapped to a file name (`a%2Fb`) aborted the whole
+  discovery. It is skipped.
+- Directories covered by an exclude pattern ending in `*` were requested
+  anyway, and one that redirected to a login page aborted the discovery.
+- With several requests in flight, which files were found near `max_depth`
+  depended on response timing.
+- `<base href>` and links inside `<noscript>` were ignored; pages that are not
+  UTF-8 produced broken URLs; a compressed root page gave an empty manifest
+  instead of an error.
+- `releases` next to a crawled `releases/` was queued as a file holding the
+  listing. A path that is both a file and a directory is now reported as a
+  collision by discovery instead of failing during the download.
+- With `preserve_paths: false`, patterns only saw the file name, so
+  `private/*` excluded nothing. `?` matched a byte instead of a character.
+
+#### Metalink
+- Metalink 3 documents returned an empty list. They are an error now.
+- `x` and `./x` were not recognised as the same file.
+- Spaces next to an entity (`Rock &amp; Roll`) were dropped.
+
 ## [0.7.0] - 2026-11-26
 
 Deep-dive audit of the whole engine, plus issues #20 and #21. The defects
@@ -713,7 +874,8 @@ adds proper infrastructure, and restructures the public API.
 - Crash recovery and resume
 - Segment-level progress tracking for HTTP downloads
 
-[Unreleased]: https://github.com/goshitsarch-eng/gosh-dl/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/goshitsarch-eng/gosh-dl/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/goshitsarch-eng/gosh-dl/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/goshitsarch-eng/gosh-dl/compare/v0.6.3...v0.7.0
 [0.6.4]: https://github.com/goshitsarch-eng/gosh-dl/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/goshitsarch-eng/gosh-dl/compare/v0.6.2...v0.6.3

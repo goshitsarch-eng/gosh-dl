@@ -81,7 +81,8 @@ impl TryFrom<u8> for ExtensionType {
 #[derive(Debug, Clone, Default)]
 pub struct SelectiveAck {
     /// Bitmask of received packets after ack_nr
-    /// Each bit represents a packet, bit 0 = ack_nr + 2, bit 1 = ack_nr + 3, etc.
+    /// Each bit represents a packet; the least significant bit of the first
+    /// byte is ack_nr + 2, the next one ack_nr + 3, etc.
     pub bitmask: Vec<u8>,
 }
 
@@ -101,8 +102,8 @@ impl SelectiveAck {
             return false;
         }
 
-        // Bits are in reverse order within each byte (MSB first)
-        (self.bitmask[byte_idx] & (0x80 >> bit_idx)) != 0
+        // BEP 29: the least significant bit of each byte comes first
+        (self.bitmask[byte_idx] & (1 << bit_idx)) != 0
     }
 
     /// Set a packet as acknowledged
@@ -115,15 +116,18 @@ impl SelectiveAck {
             self.bitmask.push(0);
         }
 
-        self.bitmask[byte_idx] |= 0x80 >> bit_idx;
+        self.bitmask[byte_idx] |= 1 << bit_idx;
     }
 
     /// Encode the extension data
     pub fn encode(&self) -> Vec<u8> {
-        let mut data = Vec::with_capacity(2 + self.bitmask.len());
+        // BEP 29: at least 32 bits, in multiples of 32 bits
+        let len = self.bitmask.len().next_multiple_of(4).max(4);
+        let mut data = Vec::with_capacity(2 + len);
         data.push(ExtensionType::None as u8); // Next extension (none)
-        data.push(self.bitmask.len() as u8); // Length
+        data.push(len as u8); // Length
         data.extend_from_slice(&self.bitmask);
+        data.resize(2 + len, 0);
         data
     }
 }
@@ -451,5 +455,25 @@ mod tests {
         assert_eq!(PacketType::try_from(3).unwrap(), PacketType::Reset);
         assert_eq!(PacketType::try_from(4).unwrap(), PacketType::Syn);
         assert!(PacketType::try_from(5).is_err());
+    }
+
+    /// BEP 29: the mask is at least 32 bits, in multiples of 32 bits, and the
+    /// least significant bit of the first byte stands for `ack_nr + 2`.
+    /// Encoding and decoding with the same wrong order round-trips fine, so
+    /// this pins the bytes on the wire.
+    #[test]
+    fn test_selective_ack_wire_format() {
+        let mut sack = SelectiveAck::default();
+        sack.set_acked(0); // ack_nr + 2
+        sack.set_acked(9); // ack_nr + 11
+        assert_eq!(
+            sack.encode(),
+            [0, 4, 0b0000_0001, 0b0000_0010, 0, 0],
+            "next-extension, length, then the LSB-first mask"
+        );
+
+        let received = SelectiveAck::new(vec![0b0000_0100, 0, 0, 0]);
+        assert!(received.is_acked(2));
+        assert!(!received.is_acked(5));
     }
 }

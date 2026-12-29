@@ -13,6 +13,9 @@
 //! versa — the failure mode of the previous design, where ACKs were only
 //! processed inside `read()`.
 //!
+//! Dropping the socket closes the connection; the driver stays behind for up
+//! to [`LINGER_TIMEOUT`] until the peer has acknowledged everything written.
+//!
 //! # Connection IDs (BEP 29)
 //!
 //! The initiator picks `conn_id_recv = C` (random) and `conn_id_send =
@@ -28,12 +31,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, Mutex, Notify};
-use tokio::time::timeout;
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::time::{timeout, timeout_at};
 
 use super::congestion::LedbatController;
-use super::congestion::MSS;
-use super::packet::{timestamp_us, Packet, PacketType, SelectiveAck, MAX_PAYLOAD_SIZE};
+use super::congestion::{MSS, NO_DELAY_SAMPLE};
+use super::packet::{
+    timestamp_us, Packet, PacketType, SelectiveAck, HEADER_SIZE, MAX_PAYLOAD_SIZE,
+};
 use super::state::{ConnectionState, ConnectionStats, PendingPacket};
 
 /// Maximum number of retransmissions before giving up
@@ -50,6 +55,10 @@ const DRIVER_TICK: Duration = Duration::from_millis(50);
 
 /// Overall inactivity timeout for a blocked write
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a dropped socket keeps retransmitting what the peer has not
+/// acknowledged yet
+const LINGER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// uTP socket configuration
 #[derive(Debug, Clone)]
@@ -101,11 +110,18 @@ pub struct UtpSocketInner {
     /// Our sequence number (next to send)
     pub seq_nr: u16,
 
+    /// The first sequence number we used, which our SYN-ACK announces
+    initial_seq_nr: u16,
+
     /// Their last in-order sequence number (what we acknowledge)
     pub ack_nr: u16,
 
     /// Last ACK value we sent (to detect when a new ACK is due)
     pub last_ack_sent: u16,
+
+    /// Last receive window we advertised (to detect when the reader has
+    /// drained enough to announce a larger one)
+    last_window_sent: u32,
 
     /// Congestion controller
     pub congestion: LedbatController,
@@ -220,8 +236,10 @@ impl UtpSocketInner {
             recv_conn_id,
             state,
             seq_nr,
+            initial_seq_nr: seq_nr,
             ack_nr,
             last_ack_sent: ack_nr,
+            last_window_sent: config.recv_window,
             congestion,
             pending_packets: BTreeMap::new(),
             ooo_packets: BTreeMap::new(),
@@ -230,7 +248,7 @@ impl UtpSocketInner {
             // Optimistic until the peer's first packet tells us its window;
             // send_data still clamps to the congestion window.
             remote_window: 64 * 1024,
-            reply_micro: 0,
+            reply_micro: NO_DELAY_SAMPLE,
             pending_fin: None,
             last_recv_time: now,
             last_send_time: now,
@@ -273,9 +291,23 @@ impl UtpSocketInner {
 
     /// Process a received packet
     pub async fn process_packet(&mut self, pkt: Packet) -> io::Result<()> {
+        if pkt.is_reset()
+            && pkt.connection_id != self.send_conn_id
+            && pkt.connection_id != self.recv_conn_id
+        {
+            // Meant for a connection with a neighboring ID
+            return Ok(());
+        }
+
         self.last_recv_time = Instant::now();
         if pkt.wnd_size > 0 || pkt.is_state() || pkt.is_data() {
+            let was_closed = self.remote_window < MSS;
             self.remote_window = pkt.wnd_size;
+            if was_closed && self.remote_window >= MSS {
+                // What we sent meanwhile was dropped for lack of room, not
+                // by the network: do not wait out the backed-off RTO.
+                self.congestion.reset_backoff();
+            }
         }
         self.stats.packets_received += 1;
 
@@ -314,7 +346,10 @@ impl UtpSocketInner {
 
                 if pkt.is_syn() {
                     // Retransmitted SYN (our SYN-ACK was lost): re-ack it.
-                    let ack = self.build_packet(PacketType::State, Vec::new());
+                    // The peer takes this seq_nr for that of our first data
+                    // packet, which may have been sent already.
+                    let mut ack = self.build_packet(PacketType::State, Vec::new());
+                    ack.seq_nr = self.initial_seq_nr;
                     self.send_packet_direct(ack).await?;
                     return Ok(());
                 }
@@ -339,7 +374,11 @@ impl UtpSocketInner {
                     // A FIN is ordered like data: it only takes effect once
                     // every sequence number before it has been received.
                     if had_payload {
-                        self.pending_fin = Some(seq_nr);
+                        // Without its payload (no room for it) the FIN must
+                        // not be acknowledged either.
+                        if seq_nr == self.ack_nr || self.ooo_packets.contains_key(&seq_nr) {
+                            self.pending_fin = Some(seq_nr);
+                        }
                     } else if seq_nr == self.ack_nr.wrapping_add(1) {
                         self.ack_nr = seq_nr;
                         self.fin_received = true;
@@ -363,11 +402,12 @@ impl UtpSocketInner {
                     // ACK the FIN promptly
                     let ack = self.build_packet(PacketType::State, Vec::new());
                     self.send_packet_direct(ack).await?;
-                    if self.fin_sent {
-                        self.state = ConnectionState::Closed;
+                    // Done only once the peer has everything we sent
+                    self.state = if self.fin_sent && self.pending_packets.is_empty() {
+                        ConnectionState::Closed
                     } else {
-                        self.state = ConnectionState::Closing;
-                    }
+                        ConnectionState::Closing
+                    };
                 }
 
                 if is_data && self.state.can_receive_data() {
@@ -401,6 +441,11 @@ impl UtpSocketInner {
                     pkt.selective_ack.as_ref(),
                     pkt.timestamp_diff_us,
                 );
+                if pkt.is_data() || pkt.is_fin() {
+                    // Retransmitted because our ACK was lost
+                    let ack = self.build_packet(PacketType::State, Vec::new());
+                    self.send_packet_direct(ack).await?;
+                }
                 if self.pending_packets.is_empty() && self.fin_sent {
                     self.state = ConnectionState::Closed;
                 }
@@ -461,8 +506,7 @@ impl UtpSocketInner {
     /// Whether a payload of `len` bytes still fits in our receive window.
     ///
     /// A peer that ignores the window we advertise (or spoofs sequence
-    /// numbers) could otherwise grow `recv_buffer`/`ooo_packets` without
-    /// bound while nobody reads.
+    /// numbers) could otherwise grow `ooo_packets` without bound.
     fn fits_recv_window(&self, len: usize) -> bool {
         self.buffered_bytes().saturating_add(len) <= self.recv_window as usize
     }
@@ -472,12 +516,15 @@ impl UtpSocketInner {
         let expected = self.ack_nr.wrapping_add(1);
 
         if seq_nr == expected {
-            if !self.fits_recv_window(payload.len()) {
+            // Out-of-order data does not count here: it only becomes readable
+            // through this packet, so it would never make room for it.
+            // Memory stays bounded by twice the window.
+            if self.recv_buffer.len().saturating_add(payload.len()) > self.recv_window as usize {
                 // Window overrun: drop without advancing ack_nr so the peer
                 // retransmits once the reader has drained the buffer.
                 tracing::trace!(
                     "uTP recv window full ({} buffered, {} window); dropping seq {}",
-                    self.buffered_bytes(),
+                    self.recv_buffer.len(),
                     self.recv_window,
                     seq_nr
                 );
@@ -523,14 +570,18 @@ impl UtpSocketInner {
 
         let mut sent = 0;
 
-        // Respect both the congestion window and the peer's receive window
-        // (an unknown/zero remote window still admits one MSS so the
-        // window-update feedback loop can start).
-        while sent < data.len()
-            && self.congestion.can_send()
-            && self.congestion.bytes_in_flight() < self.remote_window.max(MSS)
-        {
+        while sent < data.len() && self.congestion.can_send() {
             let end = (sent + MAX_PAYLOAD_SIZE).min(data.len());
+
+            // The whole packet has to fit the peer's receive window, or it is
+            // dropped on arrival. With nothing in flight one packet goes out
+            // regardless, as a probe: the update that reopens a closed window
+            // can get lost.
+            let in_flight = self.congestion.bytes_in_flight();
+            let packet_size = (HEADER_SIZE + end - sent) as u32;
+            if in_flight > 0 && in_flight.saturating_add(packet_size) > self.remote_window {
+                break;
+            }
             let chunk = data[sent..end].to_vec();
 
             let pkt = self.build_packet(PacketType::Data, chunk);
@@ -554,9 +605,9 @@ impl UtpSocketInner {
     pub async fn close(&mut self) -> io::Result<()> {
         if self.state == ConnectionState::Connected {
             self.fin_sent = true;
+            self.state = ConnectionState::FinSent;
             let pkt = self.build_packet(PacketType::Fin, Vec::new());
             self.send_packet(pkt).await?;
-            self.state = ConnectionState::FinSent;
         } else if self.state == ConnectionState::Closing && !self.fin_sent {
             self.fin_sent = true;
             let pkt = self.build_packet(PacketType::Fin, Vec::new());
@@ -611,9 +662,9 @@ impl UtpSocketInner {
         let packet_type = pkt.packet_type;
         let track = pkt.is_data() || pkt.is_syn() || pkt.is_fin();
 
-        self.send_packet_direct(pkt).await?;
-
-        // Track for retransmission if it consumes a sequence number
+        // Track for retransmission if it consumes a sequence number. Done
+        // before sending: if the caller is cancelled while the channel is
+        // full, the number is used up and the packet has to follow later.
         if track {
             let mut pending = PendingPacket::new(seq_nr, data, payload);
             pending.packet_type = packet_type;
@@ -621,7 +672,7 @@ impl UtpSocketInner {
             self.pending_packets.insert(seq_nr, pending);
         }
 
-        Ok(())
+        self.send_packet_direct(pkt).await
     }
 
     /// Send a packet without tracking
@@ -638,6 +689,7 @@ impl UtpSocketInner {
             self.stats.bytes_sent += pkt.payload.len() as u64;
         }
         self.last_send_time = Instant::now();
+        self.last_window_sent = pkt.wnd_size;
         if pkt.is_state() || pkt.is_data() || pkt.is_fin() {
             self.last_ack_sent = pkt.ack_nr;
         }
@@ -710,9 +762,17 @@ impl UtpSocketInner {
         Ok(())
     }
 
-    /// Send an ACK if new data has arrived since the last one
+    /// Send an ACK if new data has arrived since the last one, or if the
+    /// reader has made room in a mostly full receive window. A peer blocked
+    /// on that window sends nothing we could answer with the new size.
     pub async fn maybe_send_ack(&mut self) -> io::Result<()> {
-        if self.ack_nr != self.last_ack_sent && self.state.can_receive_data() {
+        let half = self.recv_window / 2;
+        let freed = self
+            .available_recv_window()
+            .saturating_sub(self.last_window_sent);
+        let window_reopened = self.last_window_sent < half && freed >= half.min(2 * MSS);
+
+        if (self.ack_nr != self.last_ack_sent || window_reopened) && self.state.can_receive_data() {
             let pkt = self.build_packet(PacketType::State, Vec::new());
             self.send_packet_direct(pkt).await?;
         }
@@ -721,7 +781,7 @@ impl UtpSocketInner {
 
     /// Calculate available receive window
     fn available_recv_window(&self) -> u32 {
-        let used = self.recv_buffer.len() as u32;
+        let used = self.buffered_bytes().min(u32::MAX as usize) as u32;
         self.recv_window.saturating_sub(used)
     }
 
@@ -764,11 +824,10 @@ pub type CleanupFn = Box<dyn FnOnce() + Send>;
 
 /// Owns the cleanup callback for the lifetime of the driver future.
 ///
-/// `Drop for UtpSocket` aborts the driver task, which drops the future
-/// without running the code after its loop; a plain "call cleanup at the
-/// end" therefore leaked the multiplexer's `(addr, conn_id)` entry for every
-/// socket dropped while still connected. Running the callback from `Drop`
-/// covers normal exit, abort, and runtime shutdown alike.
+/// A plain "call cleanup at the end" of the driver would leak the
+/// multiplexer's `(addr, conn_id)` entry whenever the future is dropped early.
+/// Running the callback from `Drop` covers normal exit, panic, and runtime
+/// shutdown alike.
 struct CleanupGuard(Option<CleanupFn>);
 
 impl Drop for CleanupGuard {
@@ -784,7 +843,9 @@ pub struct UtpSocket {
     inner: Arc<Mutex<UtpSocketInner>>,
     /// Signalled by the driver whenever state, buffers, or windows change
     wakeup: Arc<Notify>,
-    driver: tokio::task::JoinHandle<()>,
+    /// Never sent on: dropping it with the socket tells the driver to close
+    /// the connection and end
+    _dropped: oneshot::Sender<()>,
     remote_addr: SocketAddr,
 }
 
@@ -835,20 +896,24 @@ impl UtpSocket {
         cleanup: Option<CleanupFn>,
     ) -> Self {
         let wakeup = Arc::new(Notify::new());
+        let (dropped_tx, mut dropped_rx) = oneshot::channel::<()>();
 
         let driver_inner = Arc::clone(&inner);
         let driver_wakeup = Arc::clone(&wakeup);
         // Built outside the async block so it is part of the future's
-        // captured state: it runs even if the task is aborted before its
+        // captured state: it runs even if the task is dropped before its
         // first poll.
         let cleanup = CleanupGuard(cleanup);
-        let driver = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _cleanup = cleanup;
             let mut tick = tokio::time::interval(DRIVER_TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+            // Set once the socket has been dropped
+            let mut linger_deadline = None;
+
             loop {
-                tokio::select! {
+                let mut done = tokio::select! {
                     pkt = packet_rx.recv() => {
                         let mut guard = driver_inner.lock().await;
                         match pkt {
@@ -863,37 +928,47 @@ impl UtpSocket {
                                 }
                             }
                         }
-                        let done = guard.state.is_closed();
-                        drop(guard);
-                        driver_wakeup.notify_waiters();
-                        if done {
-                            break;
-                        }
+                        guard.state.is_closed()
                     }
                     _ = tick.tick() => {
                         let mut guard = driver_inner.lock().await;
-                        let retransmit_result = guard.check_retransmits().await;
-                        let _ = guard.maybe_send_ack().await;
-                        let done = guard.state.is_closed() || retransmit_result.is_err();
-                        drop(guard);
-                        if done {
-                            driver_wakeup.notify_waiters();
-                            break;
+                        if guard.check_retransmits().await.is_err() && !guard.state.is_closed() {
+                            // Cannot send any more. Readers and writers go by
+                            // the state, and nobody wakes them after this.
+                            guard.state = ConnectionState::Reset;
                         }
-                        // Wake writers periodically too: the congestion
-                        // window refills as ACKs are processed above.
-                        driver_wakeup.notify_waiters();
+                        let _ = guard.maybe_send_ack().await;
+                        guard.state.is_closed()
                     }
+                    _ = &mut dropped_rx, if linger_deadline.is_none() => {
+                        // Like a closed TCP socket: tell the peer, and stay
+                        // until it has everything that was written.
+                        linger_deadline = Some(tokio::time::Instant::now() + LINGER_TIMEOUT);
+                        let mut guard = driver_inner.lock().await;
+                        let _ = guard.close().await;
+                        !guard.fin_sent
+                    }
+                };
+
+                if let Some(deadline) = linger_deadline {
+                    done |= tokio::time::Instant::now() >= deadline
+                        || driver_inner.lock().await.pending_packets.is_empty();
+                }
+
+                // Also wakes writers on every tick: the congestion window
+                // refills as ACKs are processed above.
+                driver_wakeup.notify_waiters();
+                if done {
+                    break;
                 }
             }
-            driver_wakeup.notify_waiters();
             // `_cleanup` drops here and deregisters the connection.
         });
 
         Self {
             inner,
             wakeup,
-            driver,
+            _dropped: dropped_tx,
             remote_addr,
         }
     }
@@ -907,6 +982,12 @@ impl UtpSocket {
 
         let result = timeout(Duration::from_secs(15), async {
             loop {
+                // Registered before checking the state: the driver ends right
+                // after announcing a failure, without waking us again.
+                let notified = self.wakeup.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 {
                     let inner = self.inner.lock().await;
                     if inner.state == ConnectionState::Connected {
@@ -919,7 +1000,7 @@ impl UtpSocket {
                         ));
                     }
                 }
-                self.wakeup.notified().await;
+                notified.await;
             }
         })
         .await;
@@ -996,6 +1077,7 @@ impl UtpSocket {
     /// cannot livelock against an idle reader.
     pub async fn write_all(&self, data: &[u8]) -> io::Result<()> {
         let mut offset = 0;
+        let mut last_progress = tokio::time::Instant::now();
         while offset < data.len() {
             let notified = self.wakeup.notified();
             tokio::pin!(notified);
@@ -1013,9 +1095,13 @@ impl UtpSocket {
             };
             offset += sent;
 
-            if sent == 0 {
-                // Window full: wait for the driver to free it up.
-                if timeout(WRITE_STALL_TIMEOUT, notified).await.is_err() {
+            if sent > 0 {
+                last_progress = tokio::time::Instant::now();
+            } else {
+                // Window full: wait for the driver to free it up. It wakes us
+                // on every tick, so the deadline must not restart each time.
+                let deadline = last_progress + WRITE_STALL_TIMEOUT;
+                if timeout_at(deadline, notified).await.is_err() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "uTP write stalled (window never opened)",
@@ -1050,12 +1136,6 @@ impl UtpSocket {
     /// Get inner for direct access (used in tests)
     pub fn inner(&self) -> Arc<Mutex<UtpSocketInner>> {
         self.inner.clone()
-    }
-}
-
-impl Drop for UtpSocket {
-    fn drop(&mut self) {
-        self.driver.abort();
     }
 }
 
@@ -1239,5 +1319,308 @@ mod tests {
             5,
             "first peer data packet was dropped"
         );
+    }
+
+    const PEER: &str = "127.0.0.1:1";
+
+    type Sent = mpsc::Receiver<(Vec<u8>, SocketAddr)>;
+
+    /// An accepted connection: receives on 101, peer's next seq is 2.
+    fn connected_inner(config: UtpConfig) -> (UtpSocketInner, Sent) {
+        let (tx, rx) = mpsc::channel(256);
+        let mut sock = UtpSocketInner::new_incoming(PEER.parse().unwrap(), 100, 1, tx, config);
+        sock.state = ConnectionState::Connected;
+        (sock, rx)
+    }
+
+    /// Everything the socket has sent so far.
+    fn sent_packets(rx: &mut Sent) -> Vec<Packet> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|(bytes, _)| Packet::decode(&bytes).unwrap())
+            .collect()
+    }
+
+    /// A connected socket with its driver running, its outgoing packets, and
+    /// the channel that feeds it incoming ones. Our next seq is 2, the
+    /// peer's is 700.
+    async fn connected_socket() -> (UtpSocket, Sent, mpsc::Sender<Packet>) {
+        let (out_tx, mut out_rx) = mpsc::channel(1024);
+        let (in_tx, in_rx) = mpsc::channel(256);
+        let sock = UtpSocket::new_outgoing(
+            PEER.parse().unwrap(),
+            500,
+            out_tx,
+            in_rx,
+            UtpConfig::default(),
+            None,
+        );
+        let (connected, ()) = tokio::join!(sock.connect(), async {
+            out_rx.recv().await.unwrap();
+            let syn_ack = Packet::state(500, 700, 1).with_window(64 * 1024);
+            in_tx.send(syn_ack).await.unwrap();
+        });
+        connected.unwrap();
+        (sock, out_rx, in_tx)
+    }
+
+    /// The acceptor may send data right after its SYN-ACK. If that SYN-ACK is
+    /// lost, the one answering the retransmitted SYN must still name the
+    /// first data packet, or the initiator skips what was already sent.
+    #[tokio::test]
+    async fn test_repeated_syn_ack_does_not_skip_sent_data() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let config = UtpConfig::default();
+        let mut acceptor =
+            UtpSocketInner::new_incoming(PEER.parse().unwrap(), 500, 1, tx, config.clone());
+        acceptor.accept().await.unwrap();
+        acceptor.send_data(b"hello").await.unwrap();
+        let first = sent_packets(&mut rx); // SYN-ACK (lost), data (too early)
+
+        acceptor.process_packet(Packet::syn(500, 1)).await.unwrap();
+        let syn_ack = sent_packets(&mut rx).remove(0);
+
+        let (tx, _rx) = mpsc::channel(16);
+        let mut initiator = UtpSocketInner::new_outgoing(PEER.parse().unwrap(), 500, tx, config);
+        initiator.connect().await.unwrap();
+        initiator.process_packet(syn_ack).await.unwrap();
+        // The acceptor retransmits its data.
+        initiator.process_packet(first[1].clone()).await.unwrap();
+        assert_eq!(initiator.available_data(), 5, "first data packet was lost");
+    }
+
+    #[tokio::test]
+    async fn test_fin_payload_dropped_by_full_window_is_not_acked() {
+        let (mut sock, _rx) = connected_inner(UtpConfig {
+            recv_window: 5,
+            ..UtpConfig::default()
+        });
+        sock.process_packet(Packet::data(101, 2, 0, b"12345".to_vec()))
+            .await
+            .unwrap();
+        let mut fin = Packet::fin(101, 3, 0);
+        fin.payload = b"tail".to_vec();
+        sock.process_packet(fin.clone()).await.unwrap();
+        assert_eq!(sock.ack_nr, 2, "acknowledged a payload it threw away");
+        assert!(!sock.fin_received);
+
+        // The retransmission succeeds once the reader has caught up.
+        assert_eq!(sock.read_data(&mut [0; 16]), 5);
+        sock.process_packet(fin).await.unwrap();
+        assert_eq!(sock.available_data(), 4);
+        assert!(sock.fin_received);
+    }
+
+    /// Both sides close at once: the peer's FIN does not acknowledge our
+    /// data, which must keep being retransmitted.
+    #[tokio::test]
+    async fn test_peer_fin_does_not_abandon_unacked_data() {
+        let (mut sock, _rx) = connected_inner(UtpConfig::default());
+        let last_acked = sock.seq_nr.wrapping_sub(1);
+        sock.send_data(b"hello").await.unwrap();
+        sock.close().await.unwrap();
+
+        sock.process_packet(Packet::fin(101, 2, last_acked))
+            .await
+            .unwrap();
+        assert_eq!(sock.pending_packets.len(), 2);
+        assert!(!sock.state.is_closed(), "gave up on unacknowledged data");
+
+        let all_acked = sock.seq_nr.wrapping_sub(1);
+        sock.process_packet(Packet::state(101, 3, all_acked))
+            .await
+            .unwrap();
+        assert_eq!(sock.state, ConnectionState::Closed);
+    }
+
+    #[tokio::test]
+    async fn test_retransmitted_fin_is_acked_again() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig::default());
+        sock.process_packet(Packet::fin(101, 2, 0)).await.unwrap();
+        assert_eq!(sent_packets(&mut rx).len(), 1); // lost on the way
+
+        sock.process_packet(Packet::fin(101, 2, 0)).await.unwrap();
+        let again = sent_packets(&mut rx);
+        assert_eq!(
+            again.len(),
+            1,
+            "the peer retries its FIN until it times out"
+        );
+        assert_eq!(again[0].ack_nr, 2);
+    }
+
+    /// Nothing sent after the FIN reaches the peer's reader, so accepting it
+    /// would report success for lost data.
+    #[tokio::test]
+    async fn test_write_after_shutdown_is_rejected() {
+        let (mut sock, _rx) = connected_inner(UtpConfig::default());
+        sock.close().await.unwrap();
+        assert!(sock.send_data(b"late").await.is_err());
+    }
+
+    /// `PeerConnection::disconnect` shuts down and drops: data and FIN still
+    /// in flight must be retransmitted, as they are for a closed TCP socket.
+    #[tokio::test]
+    async fn test_dropped_socket_still_retransmits() {
+        let (sock, mut rx, in_tx) = connected_socket().await;
+        sock.write_all(b"hello").await.unwrap();
+        sock.shutdown().await.unwrap();
+        assert_eq!(sent_packets(&mut rx).len(), 2);
+        drop(sock); // both packets are lost
+
+        let mut resent = Vec::new();
+        while resent.len() < 2 {
+            let next = timeout(Duration::from_millis(1500), rx.recv()).await;
+            let (bytes, _) = next.unwrap().expect("socket died with unacked data");
+            resent.push(Packet::decode(&bytes).unwrap());
+        }
+        assert_eq!(resent[0].payload, b"hello");
+        assert!(resent[1].is_fin());
+
+        // Fully acknowledged: the driver ends.
+        in_tx.send(Packet::state(500, 700, 3)).await.unwrap();
+        timeout(Duration::from_secs(1), in_tx.closed())
+            .await
+            .expect("driver outlived the connection");
+    }
+
+    /// A socket dropped without `shutdown()` tells the peer, which otherwise
+    /// waits forever if it only reads.
+    #[tokio::test]
+    async fn test_dropped_socket_sends_fin() {
+        let (sock, mut rx, _in_tx) = connected_socket().await;
+        drop(sock);
+        let next = timeout(Duration::from_secs(1), rx.recv()).await;
+        let (bytes, _) = next.unwrap().expect("socket vanished silently");
+        assert!(Packet::decode(&bytes).unwrap().is_fin());
+    }
+
+    /// The driver also ends when it cannot send any more. Readers blocked at
+    /// that point have nobody left to wake them.
+    #[tokio::test]
+    async fn test_failed_retransmit_wakes_reader() {
+        let (sock, rx, _in_tx) = connected_socket().await;
+        sock.write_all(b"hello").await.unwrap();
+        for pending in sock.inner().lock().await.pending_packets.values_mut() {
+            pending.last_sent -= Duration::from_secs(10);
+        }
+        drop(rx);
+        let read = timeout(Duration::from_secs(1), sock.read(&mut [0; 8])).await;
+        assert!(read.expect("reader hangs on a dead connection").is_err());
+    }
+
+    /// The driver wakes writers on every tick, so the stall timeout has to
+    /// measure lack of progress, not lack of wakeups.
+    #[tokio::test(start_paused = true)]
+    async fn test_stalled_write_times_out() {
+        let (sock, _rx, _in_tx) = connected_socket().await;
+        let write = timeout(WRITE_STALL_TIMEOUT * 2, sock.write_all(&[0; 64 * 1024])).await;
+        let error = write.expect("stall timeout never fired").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Cancelling a write or shutdown that waits for room in the send channel
+    /// must not lose the sequence number it already took.
+    #[tokio::test]
+    async fn test_cancelled_send_leaves_no_sequence_gap() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send((Vec::new(), PEER.parse().unwrap())).unwrap();
+        let mut sock =
+            UtpSocketInner::new_incoming(PEER.parse().unwrap(), 100, 1, tx, UtpConfig::default());
+        sock.state = ConnectionState::Connected;
+
+        let brief = Duration::from_millis(10);
+        assert!(timeout(brief, sock.send_data(b"hello")).await.is_err());
+        assert_eq!(sock.pending_packets.len(), 1, "seq used up but not tracked");
+
+        assert!(timeout(brief, sock.close()).await.is_err());
+        assert!(timeout(brief, sock.close()).await.is_ok(), "second FIN");
+        assert_eq!(sock.pending_packets.len(), 2);
+        assert_eq!(sock.state, ConnectionState::FinSent);
+    }
+
+    /// Once the peer has seen a closed window it stops sending, so nothing it
+    /// does will make us report that the reader has caught up.
+    #[tokio::test]
+    async fn test_drained_reader_reopens_window() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig {
+            recv_window: 10_000,
+            ..UtpConfig::default()
+        });
+        sock.process_packet(Packet::data(101, 2, 0, vec![0; 10_000]))
+            .await
+            .unwrap();
+        assert_eq!(sent_packets(&mut rx).pop().unwrap().wnd_size, 0);
+
+        sock.read_data(&mut [0; 10_000]);
+        sock.maybe_send_ack().await.unwrap();
+        let update = sent_packets(&mut rx).pop().expect("no window update");
+        assert!(update.is_state());
+        assert_eq!(update.wnd_size, 10_000);
+
+        // Once is enough.
+        sock.maybe_send_ack().await.unwrap();
+        assert!(sent_packets(&mut rx).is_empty());
+    }
+
+    /// Probes of a closed window are dropped by the receiver and back the RTO
+    /// off to a minute; that is not congestion once the window reopens.
+    #[tokio::test]
+    async fn test_reopened_window_ends_rto_backoff() {
+        let (mut sock, _rx) = connected_inner(UtpConfig::default());
+        let last_acked = sock.seq_nr.wrapping_sub(1);
+        sock.process_packet(Packet::state(101, 2, last_acked))
+            .await
+            .unwrap();
+        let rto = sock.congestion.rto();
+        sock.send_data(b"probe").await.unwrap();
+        for _ in 0..6 {
+            sock.congestion.on_timeout();
+        }
+        let reopened = Packet::state(101, 2, last_acked).with_window(64 * 1024);
+        sock.process_packet(reopened).await.unwrap();
+        assert_eq!(sock.congestion.rto(), rto);
+    }
+
+    /// BEP 29: a packet may only be sent if it fits the peer's window. One
+    /// that does not is dropped on arrival and costs a full RTO.
+    #[tokio::test]
+    async fn test_send_respects_remote_window() {
+        let (mut sock, _rx) = connected_inner(UtpConfig::default());
+        sock.remote_window = 2_000;
+        let sent = sock.send_data(&[0; 5_000]).await.unwrap();
+        assert_eq!(sent, MAX_PAYLOAD_SIZE, "second packet overruns the window");
+    }
+
+    /// Out-of-order data takes up receive window: a peer told otherwise sends
+    /// packets that can only be dropped.
+    #[tokio::test]
+    async fn test_advertised_window_counts_out_of_order_data() {
+        let (mut sock, mut rx) = connected_inner(UtpConfig {
+            recv_window: 10,
+            ..UtpConfig::default()
+        });
+        sock.process_packet(Packet::data(101, 3, 0, b"abcde".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(sent_packets(&mut rx).pop().unwrap().wnd_size, 5);
+    }
+
+    /// Out-of-order data is acknowledged selectively and cannot be given
+    /// back, so it must never keep out the packet that makes it readable.
+    #[tokio::test]
+    async fn test_missing_packet_fits_beside_out_of_order_data() {
+        let (mut sock, _rx) = connected_inner(UtpConfig {
+            recv_window: 10,
+            ..UtpConfig::default()
+        });
+        for seq in [3, 4] {
+            sock.process_packet(Packet::data(101, seq, 0, b"abcde".to_vec()))
+                .await
+                .unwrap();
+        }
+        sock.process_packet(Packet::data(101, 2, 0, b"12345".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(sock.available_data(), 15, "connection is deadlocked");
     }
 }

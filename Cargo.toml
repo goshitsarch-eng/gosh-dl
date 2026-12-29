@@ -1,6 +1,6 @@
 [package]
 name = "gosh-dl"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A fast, embeddable download engine for Rust. HTTP/HTTPS with multi-connection acceleration and full BitTorrent protocol support."
@@ -26,7 +26,7 @@ dirs = "7"
 urlencoding = "2"
 
 # HTTP client (optional — enabled by "http" feature)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "brotli"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "brotli", "socks"], optional = true }
 
 # Metalink XML parsing (optional — enabled by "metalink" feature)
 quick-xml = { version = "0.42", optional = true }
@@ -134,6 +134,18 @@ required-features = ["http"]
 [[test]]
 name = "deep_dive_torrent_regressions"
 required-features = ["torrent"]
+
+[[test]]
+name = "lifecycle_regressions"
+required-features = ["http"]
+
+[[test]]
+name = "lifecycle_torrent_regressions"
+required-features = ["torrent"]
+
+[[test]]
+name = "download_controls"
+required-features = ["http"]
 
 [[example]]
 name = "magnet_smoke"

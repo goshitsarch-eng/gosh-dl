@@ -47,6 +47,14 @@ pub(crate) const ACCEPT_ENCODING_IDENTITY: &str = "identity";
 /// session.
 pub(crate) type SharedValidators = Arc<RwLock<ResumeValidators>>;
 
+/// Asked once the output path of a download is known (which can take a
+/// server response, when the name comes from `Content-Disposition`); returns
+/// the partial file to use for it. The engine uses this to learn the name
+/// early and to keep two downloads with the same name out of each other's
+/// partial file.
+pub(crate) type PartPathClaim =
+    Arc<dyn Fn(PathBuf) -> futures::future::BoxFuture<'static, Result<PathBuf>> + Send + Sync>;
+
 fn log_progress_invariant(context: &str, progress: &DownloadProgress) {
     if let Some(total_size) = progress.total_size {
         if progress.completed_size > total_size {
@@ -80,7 +88,7 @@ pub(crate) fn partial_path_for(save_path: &Path) -> PathBuf {
 const MAX_RENAME_CANDIDATES: u32 = 10_000;
 
 /// `report.pdf` -> `report (2).pdf`; `README` -> `README (2)`.
-fn numbered_sibling(target: &Path, n: u32) -> PathBuf {
+pub(crate) fn numbered_sibling(target: &Path, n: u32) -> PathBuf {
     let stem = target
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -272,6 +280,62 @@ impl HttpDownloader {
         request
     }
 
+    /// Find out what the server supports. The outer error is cancellation;
+    /// the inner one says why the server could not be probed.
+    ///
+    /// Transient failures are retried: the answer decides between many
+    /// connections and one, and whether a partial file can be continued, so
+    /// a single `503` must not settle it for the whole download.
+    #[allow(clippy::too_many_arguments)]
+    async fn probe(
+        &self,
+        url: &str,
+        user_agent: &str,
+        referer: Option<&str>,
+        headers: &[(String, String)],
+        cookies: Option<&[String]>,
+        #[cfg(feature = "recursive-http")] redirect_scope: Option<
+            &crate::http::crawl::RedirectScope,
+        >,
+        cancel_token: &CancellationToken,
+    ) -> Result<Result<(ServerCapabilities, reqwest::Url)>> {
+        let mut attempt = 0;
+        loop {
+            // HEAD first, then a one-byte ranged GET for servers that refuse
+            // HEAD (pre-signed GET-only URLs, 405s).
+            let get = self.probe_get_request(url, user_agent, referer, headers, cookies);
+            let mut head = self.client().head(url).header("User-Agent", user_agent);
+            if let Some(referer) = referer {
+                head = head.header("Referer", referer);
+            }
+            for (name, value) in headers {
+                head = head.header(name.as_str(), value.as_str());
+            }
+            if let Some(cookies) = cookies.filter(|c| !c.is_empty()) {
+                head = head.header("Cookie", cookies.join("; "));
+            }
+
+            let probed = segment::probe_with_get_fallback(head, get);
+            #[cfg(feature = "recursive-http")]
+            let probed = crate::http::crawl::scoped(redirect_scope, probed);
+            let failure = match cancellable(cancel_token, probed).await? {
+                Ok(found) => return Ok(Ok(found)),
+                Err(failure) => failure,
+            };
+            if !probe_may_succeed_later(&failure.error)
+                || !self.retry_policy.should_retry(attempt, &failure.error)
+            {
+                return Ok(Err(failure.error));
+            }
+            tracing::debug!("Probing {} failed ({}); retrying", url, failure.error);
+            let delay = self
+                .retry_policy
+                .delay_honouring(attempt, failure.retry_after);
+            cancellable(cancel_token, tokio::time::sleep(delay)).await?;
+            attempt += 1;
+        }
+    }
+
     /// Get the retry policy
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
@@ -328,6 +392,7 @@ impl HttpDownloader {
             None,
             None,
             None,
+            None,
             cancel_token,
             progress_callback,
         )
@@ -353,6 +418,8 @@ impl HttpDownloader {
         // Capabilities the caller has just probed, to avoid asking the
         // server the same question twice. `None` = probe here.
         probed: Option<ServerCapabilities>,
+        // Partial file to use; `None` = `<final name>.part`.
+        part_path: Option<PathBuf>,
         cancel_token: CancellationToken,
         progress_callback: F,
     ) -> Result<PathBuf>
@@ -389,32 +456,22 @@ impl HttpDownloader {
             }
         }
 
-        // Probe for metadata: HEAD first, then a one-byte ranged GET for
-        // servers that refuse HEAD (pre-signed GET-only URLs, 405s). The GET
-        // builder already carries every header and `Accept-Encoding`.
-        let mut head_request = self.client().head(url).header("User-Agent", ua);
-        if let Some(referer) = referer {
-            head_request = head_request.header("Referer", referer);
-        }
-        for (name, value) in headers {
-            head_request = head_request.header(name.as_str(), value.as_str());
-        }
-        if let Some(cookie_list) = cookies {
-            if !cookie_list.is_empty() {
-                head_request = head_request.header("Cookie", cookie_list.join("; "));
-            }
-        }
+        // Probe for metadata
         let probe = match probed {
             Some(capabilities) => Ok((capabilities, None)),
-            None => {
-                let get_probe = self.probe_get_request(url, ua, referer, headers, cookies);
-                cancellable(
+            None => self
+                .probe(
+                    url,
+                    ua,
+                    referer,
+                    headers,
+                    cookies,
+                    #[cfg(feature = "recursive-http")]
+                    redirect_scope.as_ref(),
                     &cancel_token,
-                    segment::probe_with_get_fallback(head_request, get_probe),
                 )
                 .await?
-                .map(|(capabilities, final_url)| (capabilities, Some(final_url)))
-            }
+                .map(|(capabilities, final_url)| (capabilities, Some(final_url))),
         };
 
         let (content_length, supports_range, suggested_filename, etag, last_modified) = match probe
@@ -484,7 +541,7 @@ impl HttpDownloader {
         }
 
         // Use .part extension during download
-        let part_path = partial_path_for(&save_path);
+        let part_path = part_path.unwrap_or_else(|| partial_path_for(&save_path));
 
         // Check if we can resume
         let existing_size = if supports_range && part_path.exists() {
@@ -557,7 +614,10 @@ impl HttpDownloader {
             // 429, 5xx) is retried with the same back-off as a mid-stream
             // failure; the segmented path already did this, so only small or
             // non-range downloads used to fail on the first hiccup.
-            let response = match cancellable(&cancel_token, attempt_request.send()).await? {
+            let sent = attempt_request.send();
+            #[cfg(feature = "recursive-http")]
+            let sent = crate::http::crawl::scoped(redirect_scope.as_ref(), sent);
+            let response = match cancellable(&cancel_token, sent).await? {
                 Ok(response) => response,
                 Err(e) => {
                     let err = EngineError::from(e);
@@ -604,7 +664,10 @@ impl HttpDownloader {
                 );
                 if self.retry_policy.should_retry(stream_attempt, &err) {
                     stream_attempt += 1;
-                    let delay = self.retry_policy.delay_for_attempt(stream_attempt - 1);
+                    let delay = self.retry_policy.delay_honouring(
+                        stream_attempt - 1,
+                        connection::retry_after(response.headers()),
+                    );
                     tracing::warn!(
                         "{} returned {} (attempt {}/{}), retrying",
                         url,
@@ -738,20 +801,7 @@ impl HttpDownloader {
             match result {
                 Ok(_) => {
                     // Verify checksum before renaming (if checksum was provided)
-                    if let Some(expected) = checksum {
-                        let verified = verify_checksum(&part_path, expected).await?;
-                        if !verified {
-                            let actual = compute_checksum(&part_path, expected.algorithm).await?;
-                            return Err(checksum::checksum_mismatch_error(
-                                &expected.value,
-                                &actual,
-                            ));
-                        }
-                        tracing::debug!(
-                            "Checksum verified: {} matches expected",
-                            expected.algorithm
-                        );
-                    }
+                    verify_partial(&part_path, checksum, &cancel_token).await?;
 
                     // Rename .part file to final name
                     let final_path =
@@ -823,7 +873,16 @@ impl HttpDownloader {
                 return Err(EngineError::Shutdown);
             }
         } {
-            let chunk: bytes::Bytes = chunk_result.map_err(EngineError::from)?;
+            let chunk: bytes::Bytes = match chunk_result {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    // The retry measures the partial file and appends to it.
+                    // tokio may still be writing the previous chunk in the
+                    // background; wait for it so the measurement is right.
+                    file.flush().await.ok();
+                    return Err(e.into());
+                }
+            };
 
             let chunk_len = chunk.len() as u64;
 
@@ -843,7 +902,7 @@ impl HttpDownloader {
             // Write chunk to file
             file.write_all(&chunk).await.map_err(|e| {
                 EngineError::storage(
-                    StorageErrorKind::Io,
+                    StorageErrorKind::from_io(&e),
                     PathBuf::new(),
                     format!("Failed to write: {}", e),
                 )
@@ -887,7 +946,7 @@ impl HttpDownloader {
         // Flush and sync
         file.flush().await.map_err(|e| {
             EngineError::storage(
-                StorageErrorKind::Io,
+                StorageErrorKind::from_io(&e),
                 PathBuf::new(),
                 format!("Failed to flush: {}", e),
             )
@@ -968,6 +1027,7 @@ impl HttpDownloader {
             None,
             None,
             None,
+            None,
             progress_callback,
             segmented_ref,
         )
@@ -995,6 +1055,7 @@ impl HttpDownloader {
         validators: Option<SharedValidators>,
         download_limiter: Option<Arc<crate::limiter::RateLimiter>>,
         mirror_manager: Option<Arc<MirrorManager>>,
+        part_path_claim: Option<PartPathClaim>,
         progress_callback: F,
         segmented_ref: Option<Arc<RwLock<Option<Arc<SegmentedDownload>>>>>,
     ) -> Result<(PathBuf, Option<Arc<SegmentedDownload>>)>
@@ -1009,34 +1070,41 @@ impl HttpDownloader {
         // validation against the server's current ones.
         let saved_validators = validators.as_ref().map(|cell| cell.read().clone());
 
+        // Whether an earlier attempt found out how to continue its partial
+        // file, should there be one.
+        let was_resumable = saved_segments.is_some()
+            || saved_validators
+                .as_ref()
+                .is_some_and(|v| v.etag.is_some() || v.last_modified.is_some());
+
         // Probe server capabilities
-        let mut probe = self.client().head(url).header("User-Agent", ua);
-        if let Some(referer) = referer {
-            probe = probe.header("Referer", referer);
-        }
-        for (name, value) in headers {
-            probe = probe.header(name.as_str(), value.as_str());
-        }
-        if let Some(cookies) = cookies.filter(|c| !c.is_empty()) {
-            probe = probe.header("Cookie", cookies.join("; "));
-        }
-        let get_probe = self.probe_get_request(url, ua, referer, headers, cookies);
-        let probed = cancellable(
-            &cancel_token,
-            segment::probe_with_get_fallback(probe, get_probe),
-        )
-        .await?
-        .map(|(capabilities, _)| capabilities);
-        let capabilities = probed.unwrap_or_else(|err| {
-            tracing::debug!("Probing {} failed ({}); downloading unprobed", url, err);
-            ServerCapabilities {
-                content_length: None,
-                supports_range: false,
-                etag: None,
-                last_modified: None,
-                suggested_filename: None,
+        let mut probe_failure = None;
+        let capabilities = match self
+            .probe(
+                url,
+                ua,
+                referer,
+                headers,
+                cookies,
+                #[cfg(feature = "recursive-http")]
+                redirect_scope.as_ref(),
+                &cancel_token,
+            )
+            .await?
+        {
+            Ok((capabilities, _)) => capabilities,
+            Err(err) => {
+                tracing::debug!("Probing {} failed ({}); downloading unprobed", url, err);
+                probe_failure = Some(err);
+                ServerCapabilities {
+                    content_length: None,
+                    supports_range: false,
+                    etag: None,
+                    last_modified: None,
+                    suggested_filename: None,
+                }
             }
-        });
+        };
 
         // NOTE: the shared cell must keep the *saved* validators until the
         // segmented-vs-single decision below — the single-connection fallback
@@ -1088,6 +1156,21 @@ impl HttpDownloader {
         }
 
         let save_path = save_dir.join(&final_filename);
+        let part_path = match part_path_claim {
+            Some(claim) => claim(save_path.clone()).await?,
+            None => partial_path_for(&save_path),
+        };
+        // Length of the partial file; `None` if there is none.
+        let part_len = tokio::fs::metadata(&part_path).await.ok().map(|m| m.len());
+
+        // An unprobed download starts from byte 0. If the server is merely
+        // having a bad moment, that would throw good data away; fail, and
+        // let a later resume continue from it.
+        if let Some(err) = probe_failure {
+            if was_resumable && part_len.is_some_and(|n| n > 0) && probe_may_succeed_later(&err) {
+                return Err(err);
+            }
+        }
 
         // Decide whether to use segmented download
         let use_segmented = capabilities.supports_range
@@ -1117,6 +1200,7 @@ impl HttpDownloader {
             );
 
             download.set_file_conflict_policy(Arc::clone(&self.conflict_policy));
+            download.set_part_path(part_path.clone());
 
             // Stripe segments across mirrors when more than one URL exists.
             if let Some(mirrors) = mirror_manager {
@@ -1126,15 +1210,15 @@ impl HttpDownloader {
             }
 
             // Restore or initialize segments. Saved segments are only valid
-            // if the partial file still exists: restoring progress against a
-            // fresh preallocated file would leave zero-filled holes for every
-            // range the segments claim to have downloaded.
-            let part_exists = tokio::fs::try_exists(partial_path_for(&save_path))
-                .await
-                .unwrap_or(false);
+            // for the partial file they describe: restoring progress against
+            // any other would leave zero-filled holes for every range the
+            // segments claim to have downloaded. The file may be gone, or a
+            // single-connection attempt may have started it over since.
+            // Segmented downloads always give it its full size up front, so
+            // a shorter one is not theirs.
             match saved_segments {
                 Some(segments)
-                    if part_exists && !segment::segments_cover(&segments, total_size) =>
+                    if part_len.is_some() && !segment::segments_cover(&segments, total_size) =>
                 {
                     // Without validators (no ETag / Last-Modified) a changed
                     // remote size is only visible here. Segments laid out
@@ -1147,13 +1231,14 @@ impl HttpDownloader {
                     );
                     download.init_segments(max_connections, min_segment_size);
                 }
-                Some(segments) if part_exists => {
+                Some(segments) if part_len == Some(total_size) => {
                     tracing::debug!("Restoring {} saved segments", segments.len());
                     download.restore_segments(segments);
                 }
                 Some(_) => {
                     tracing::warn!(
-                        "Partial file for {} is missing; discarding saved segments and restarting",
+                        "Partial file for {} is missing or not the one the saved segments \
+                         describe; discarding them and restarting",
                         url
                     );
                     download.init_segments(max_connections, min_segment_size);
@@ -1218,7 +1303,7 @@ impl HttpDownloader {
                     if let Some(ref slot) = segmented_ref {
                         *slot.write() = None;
                     }
-                    resume::cleanup_partial(&partial_path_for(&save_path)).await?;
+                    resume::cleanup_partial(&part_path).await?;
                     let path = self
                         .download_with_scope(
                             url,
@@ -1235,6 +1320,7 @@ impl HttpDownloader {
                             download_limiter.clone(),
                             // Ranges just misbehaved: probe afresh.
                             None,
+                            Some(part_path),
                             cancel_token,
                             {
                                 let progress_callback = Arc::clone(&progress_callback);
@@ -1247,21 +1333,25 @@ impl HttpDownloader {
                 return Err(err);
             }
 
+            // Verify before renaming: a corrupt file must not appear under
+            // the final name, let alone replace a good one already there.
+            if let Err(err) = verify_partial(&part_path, checksum, &cancel_token).await {
+                if !cancel_token.is_cancelled() {
+                    // Every segment is complete, so a retry would only hash
+                    // the same bad bytes again. Forget them; it starts over.
+                    if let Some(ref slot) = segmented_ref {
+                        *slot.write() = None;
+                    }
+                    resume::cleanup_partial(&part_path).await?;
+                }
+                return Err(err);
+            }
+            download_ref.finalize().await?;
+
             // The name actually used (differs from `save_path` when the
             // conflict policy renamed the file).
-            let save_path = download_ref.final_path();
-
-            // Verify checksum if provided
-            if let Some(expected) = checksum {
-                let verified = verify_checksum(&save_path, expected).await?;
-                if !verified {
-                    let actual = compute_checksum(&save_path, expected.algorithm).await?;
-                    return Err(checksum::checksum_mismatch_error(&expected.value, &actual));
-                }
-                tracing::debug!("Checksum verified: {} matches expected", expected.algorithm);
-            }
-
-            Ok((save_path, Some(download_ref)))
+            let final_path = download_ref.final_path();
+            Ok((final_path, Some(download_ref)))
         } else {
             // Fall back to single-connection download
             let path = self
@@ -1281,6 +1371,7 @@ impl HttpDownloader {
                     // Already probed above (a failed probe included: asking
                     // again would only repeat the same refused requests).
                     Some(capabilities),
+                    Some(part_path),
                     cancel_token,
                     {
                         let progress_callback = Arc::clone(&progress_callback);
@@ -1293,36 +1384,154 @@ impl HttpDownloader {
     }
 }
 
-/// Parse filename from Content-Disposition header
+/// Whether a failed probe says something about the moment rather than about
+/// the server. Excludes timeouts and `500`s, which some servers produce for
+/// every `HEAD` or ranged request while plain downloads work.
+fn probe_may_succeed_later(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::Network {
+            kind: NetworkErrorKind::HttpStatus(408 | 429 | 502 | 503 | 504)
+                | NetworkErrorKind::ConnectionReset
+                | NetworkErrorKind::Unreachable,
+            ..
+        }
+    )
+}
+
+/// Check a finished partial file against `checksum`, if there is one, and
+/// make sure the download is still wanted before the caller renames it.
+///
+/// Hashing a large file takes a while; a pause or cancel arriving meanwhile
+/// must win, or the download would end up "paused" with its partial file
+/// gone and be fetched all over again on resume.
+async fn verify_partial(
+    part_path: &Path,
+    checksum: Option<&ExpectedChecksum>,
+    cancel_token: &CancellationToken,
+) -> Result<()> {
+    if let Some(expected) = checksum {
+        let actual = cancellable(
+            cancel_token,
+            compute_checksum(part_path, expected.algorithm),
+        )
+        .await??;
+        if !actual.eq_ignore_ascii_case(&expected.value) {
+            return Err(checksum::checksum_mismatch_error(&expected.value, &actual));
+        }
+        tracing::debug!("Checksum verified: {} matches expected", expected.algorithm);
+    }
+    if cancel_token.is_cancelled() {
+        return Err(EngineError::Shutdown);
+    }
+    Ok(())
+}
+
+/// Header bytes as text: UTF-8 if valid, otherwise Latin-1 (which is what
+/// HTTP historically meant by non-ASCII bytes).
+pub(crate) fn decode_header_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    }
+}
+
+/// Parse the filename from a Content-Disposition header (RFC 6266).
+///
+/// `filename*` wins over `filename`, whatever their order. Only the last
+/// path component is returned: the header names a file, not a location, and
+/// some servers send the full path the file had on their side.
 pub fn parse_content_disposition(header: &str) -> Option<String> {
-    // Look for filename="..." or filename*=UTF-8''...
-    if let Some(start) = header.find("filename=") {
-        let rest = &header[start + 9..];
-        if let Some(stripped) = rest.strip_prefix('"') {
-            // Quoted filename
-            let end = stripped.find('"')?;
-            return Some(stripped[..end].to_string());
-        } else {
-            // Unquoted filename
-            let end = rest.find(';').unwrap_or(rest.len());
-            return Some(rest[..end].trim().to_string());
+    let mut plain = None;
+    let mut extended = None;
+
+    for (name, value) in disposition_params(header) {
+        if name.eq_ignore_ascii_case("filename*") {
+            extended = extended.or_else(|| decode_ext_value(&value));
+        } else if name.eq_ignore_ascii_case("filename") {
+            plain = plain.or(Some(value));
         }
     }
 
-    if let Some(start) = header.find("filename*=") {
-        let rest = &header[start + 10..];
-        // UTF-8'' prefix
-        if let Some(quote_start) = rest.find("''") {
-            let encoded = &rest[quote_start + 2..];
-            let end = encoded.find(';').unwrap_or(encoded.len());
-            // URL decode
-            if let Ok(decoded) = urlencoding::decode(&encoded[..end]) {
-                return Some(decoded.to_string());
+    [extended, plain]
+        .into_iter()
+        .flatten()
+        .find_map(|name| file_component(&name))
+}
+
+/// Split `attachment; name=value; name="quoted; value"` into its parameters.
+fn disposition_params(header: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let mut chars = header.chars().peekable();
+
+    while chars.peek().is_some() {
+        let mut name = String::new();
+        while let Some(&c) = chars.peek() {
+            if c == ';' || c == '=' {
+                break;
+            }
+            name.push(c);
+            chars.next();
+        }
+        if chars.next() != Some('=') {
+            continue; // the disposition type, or a parameter without a value
+        }
+
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let mut value = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    // Only `\"` and `\\` are escapes: servers that send a
+                    // bare Windows path do not escape its separators.
+                    '\\' => match chars.next_if(|c| matches!(c, '"' | '\\')) {
+                        Some(escaped) => value.push(escaped),
+                        None => value.push('\\'),
+                    },
+                    c => value.push(c),
+                }
+            }
+            while chars.next_if(|c| *c != ';').is_some() {}
+        } else {
+            while let Some(c) = chars.next_if(|c| *c != ';') {
+                value.push(c);
             }
         }
+        chars.next(); // the ';'
+        params.push((name.trim().to_string(), value.trim().to_string()));
     }
 
-    None
+    params
+}
+
+/// Decode an RFC 8187 `charset'language'percent-encoded` value.
+fn decode_ext_value(value: &str) -> Option<String> {
+    let mut parts = value.splitn(3, '\'');
+    let (charset, _language, encoded) = (parts.next()?, parts.next()?, parts.next()?);
+    let bytes = urlencoding::decode_binary(encoded.as_bytes());
+    if charset.eq_ignore_ascii_case("utf-8") {
+        String::from_utf8(bytes.into_owned()).ok()
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        Some(bytes.iter().map(|&b| b as char).collect())
+    } else {
+        None
+    }
+}
+
+/// The last path component of a server-supplied name, if it is usable.
+fn file_component(name: &str) -> Option<String> {
+    let component: String = name
+        .rsplit(['/', '\\'])
+        .next()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let component = component.trim();
+    if component.is_empty() || component == "." || component == ".." {
+        return None;
+    }
+    Some(component.to_string())
 }
 
 /// Extract filename from URL path
@@ -1372,6 +1581,57 @@ mod tests {
             parse_content_disposition("attachment; filename=test.zip"),
             Some("test.zip".to_string())
         );
+    }
+
+    #[test]
+    fn content_disposition_edge_cases() {
+        let parse = |header: &str| parse_content_disposition(header);
+        let some = |name: &str| Some(name.to_string());
+
+        // The extended form wins over the ASCII fallback, in either order.
+        assert_eq!(
+            parse("attachment; filename=\"na_ve.txt\"; filename*=UTF-8''na%C3%AFve.txt"),
+            some("naïve.txt")
+        );
+        assert_eq!(
+            parse("attachment; filename*=utf-8'en'na%C3%AFve.txt; filename=\"na_ve.txt\""),
+            some("naïve.txt")
+        );
+        assert_eq!(
+            parse("attachment; filename*=ISO-8859-1''na%EFve.txt"),
+            some("naïve.txt")
+        );
+        // An undecodable extended form falls back to the plain one.
+        assert_eq!(
+            parse("attachment; filename=ok.txt; filename*=UTF-8''%FF%FE"),
+            some("ok.txt")
+        );
+        // Names are case-insensitive; quoted values may hold ';' and '\"'.
+        assert_eq!(
+            parse("Attachment; FileName=\"a;b \\\"c\\\".txt\"; size=3"),
+            some("a;b \"c\".txt")
+        );
+        // A parameter that merely ends in "filename" is not the filename.
+        assert_eq!(parse("attachment; x-filename=no.txt"), None);
+        // Only the file component is used.
+        assert_eq!(
+            parse("attachment; filename=\"../../etc/passwd\""),
+            some("passwd")
+        );
+        assert_eq!(
+            parse("attachment; filename=\"C:\\dir\\report.pdf\""),
+            some("report.pdf")
+        );
+        assert_eq!(parse("attachment; filename=\"..\""), None);
+        assert_eq!(parse("attachment; filename=\"\""), None);
+        assert_eq!(parse("inline"), None);
+        assert_eq!(parse("filename=\"unterminated"), some("unterminated"));
+    }
+
+    #[test]
+    fn header_text_accepts_utf8_and_latin1() {
+        assert_eq!(decode_header_text("naïve".as_bytes()), "naïve");
+        assert_eq!(decode_header_text(b"na\xefve"), "naïve");
     }
 
     #[test]

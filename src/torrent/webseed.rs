@@ -231,6 +231,8 @@ pub struct WebSeedConfig {
     pub max_failures: u32,
     /// User agent string
     pub user_agent: String,
+    /// Proxy and TLS settings
+    pub http: crate::config::HttpConfig,
 }
 
 impl Default for WebSeedConfig {
@@ -242,6 +244,7 @@ impl Default for WebSeedConfig {
             max_backoff: Duration::from_secs(300),
             max_failures: 5,
             user_agent: format!("gosh-dl/{}", env!("CARGO_PKG_VERSION")),
+            http: crate::config::HttpConfig::default(),
         }
     }
 }
@@ -288,19 +291,18 @@ impl WebSeedManager {
         let (event_tx, event_rx) = mpsc::channel(channel_capacity);
 
         // Build HTTP client
-        let client = Client::builder()
+        let builder = Client::builder()
             .connect_timeout(config.request_timeout)
             .read_timeout(config.request_timeout)
             .user_agent(&config.user_agent)
             .gzip(false)
-            .brotli(false)
-            .build()
-            .map_err(|e| {
-                EngineError::network(
-                    NetworkErrorKind::Other,
-                    format!("Failed to create HTTP client for WebSeed: {}", e),
-                )
-            })?;
+            .brotli(false);
+        let client = config.http.apply_to(builder)?.build().map_err(|e| {
+            EngineError::network(
+                NetworkErrorKind::Other,
+                format!("Failed to create HTTP client for WebSeed: {}", e),
+            )
+        })?;
 
         // Initialize seeds from metainfo
         let seeds = Self::seeds_from_metainfo(&metainfo);

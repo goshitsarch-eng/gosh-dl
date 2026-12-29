@@ -273,10 +273,21 @@ impl TrackerClient {
         Self::with_peer_id(generate_peer_id())
     }
 
+    /// Create a tracker client whose HTTP(S) announces use the proxy and TLS
+    /// settings of `config`. (UDP and WebSocket trackers are contacted
+    /// directly.)
+    pub fn with_http_config(config: &crate::config::HttpConfig) -> Result<Self> {
+        Self::build(generate_peer_id(), config)
+    }
+
     /// Create a tracker client with a specific peer ID
     pub fn with_peer_id(peer_id: [u8; 20]) -> Result<Self> {
-        let http_client = reqwest::Client::builder()
-            .timeout(DEFAULT_TIMEOUT)
+        Self::build(peer_id, &crate::config::HttpConfig::default())
+    }
+
+    fn build(peer_id: [u8; 20], config: &crate::config::HttpConfig) -> Result<Self> {
+        let http_client = config
+            .apply_to(reqwest::Client::builder().timeout(DEFAULT_TIMEOUT))?
             .build()
             .map_err(|e| {
                 EngineError::network(

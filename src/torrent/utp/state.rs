@@ -41,7 +41,7 @@ pub enum ConnectionState {
 impl ConnectionState {
     /// Check if the connection is in a state where data can be sent
     pub fn can_send_data(&self) -> bool {
-        matches!(self, Self::Connected | Self::FinSent)
+        matches!(self, Self::Connected)
     }
 
     /// Check if the connection is in a state where data can be received

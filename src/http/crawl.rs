@@ -6,19 +6,24 @@
 
 use super::connection::with_retry;
 use super::{HttpDownloader, ACCEPT_ENCODING_IDENTITY};
-use crate::error::{EngineError, NetworkErrorKind, Result};
+use crate::error::{EngineError, NetworkErrorKind, ProtocolErrorKind, Result};
 use crate::types::{DownloadOptions, RecursiveEntry, RecursiveManifest, RecursiveOptions};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{FuturesOrdered, StreamExt};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, MAIN_SEPARATOR};
 use std::time::Duration;
 use url::Url;
 
 const MAX_DISCOVERY_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DISCOVERED_PAGES: usize = 1024;
 const MAX_DISCOVERED_FILES: usize = 10_000;
+/// Longest URL a page's links are resolved against (common servers accept no
+/// longer request line). Every link repeats it, so thousands of short links
+/// on a page with a huge URL would multiply into gigabytes of manifest.
+const MAX_BASE_URL_LEN: usize = 8 * 1024;
 /// Upper bound on fetching one directory page (including retries), so a
 /// slow-drip server cannot keep `add_http_recursive` waiting forever.
 const PAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -122,6 +127,48 @@ fn normalized_scope_prefix(root: &Url, recursive: &RecursiveOptions) -> Result<S
     normalize_path(&prefix, true)
 }
 
+tokio::task_local! {
+    /// Scope of the request the current task is sending; see [`scoped`].
+    static ACTIVE_SCOPE: RedirectScope;
+}
+
+/// Run `request` (the sending of one HTTP request) such that no redirect
+/// leading out of `scope` is followed.
+///
+/// Looking at the final URL afterwards is too late: by then the request, with
+/// every custom header the caller supplied, has been delivered to the other
+/// host. The client strips only headers it knows to be sensitive
+/// (`Authorization`, `Cookie`), not something like `X-Api-Key`.
+///
+/// The redirect policy belongs to the client, which all downloads share. It
+/// runs while the request is being polled, so it finds the scope here.
+pub(crate) async fn scoped<F: std::future::Future>(
+    scope: Option<&RedirectScope>,
+    request: F,
+) -> F::Output {
+    match scope {
+        Some(scope) => ACTIVE_SCOPE.scope(scope.clone(), request).await,
+        None => request.await,
+    }
+}
+
+/// Redirect policy hook: an error if the current request must not go to `url`.
+pub(crate) fn check_active_scope(url: &Url) -> std::result::Result<(), RedirectEscaped> {
+    let allowed = ACTIVE_SCOPE
+        .try_with(|scope| scope.contains(url))
+        .unwrap_or(true);
+    if allowed {
+        Ok(())
+    } else {
+        Err(RedirectEscaped(url.to_string()))
+    }
+}
+
+/// A redirect was not followed because it left the recursive scope.
+#[derive(Debug, thiserror::Error)]
+#[error("redirect escaped recursive scope: {0}")]
+pub(crate) struct RedirectEscaped(String);
+
 impl RedirectScope {
     pub(crate) fn new(root_url: &str, recursive: &RecursiveOptions) -> Result<Self> {
         let parsed_url = normalize_url(
@@ -131,9 +178,13 @@ impl RedirectScope {
             })?,
         )?;
 
+        Self::for_root(&parsed_url, recursive)
+    }
+
+    fn for_root(root_url: &Url, recursive: &RecursiveOptions) -> Result<Self> {
         Ok(Self {
-            scope_prefix: normalized_scope_prefix(&parsed_url, recursive)?,
-            root_url: parsed_url,
+            scope_prefix: normalized_scope_prefix(root_url, recursive)?,
+            root_url: root_url.clone(),
             same_host_only: recursive.same_host_only,
         })
     }
@@ -179,7 +230,7 @@ pub(crate) fn validate_redirect_scope(url: &Url, scope: &RedirectScope) -> Resul
     } else {
         Err(EngineError::invalid_input(
             "url",
-            format!("redirect escaped recursive scope: {}", url),
+            RedirectEscaped(url.to_string()).to_string(),
         ))
     }
 }
@@ -208,47 +259,83 @@ fn same_origin(url: &Url, root: &Url) -> bool {
     url.origin() == root.origin()
 }
 
-fn path_within_prefix(path: &str, prefix: &str) -> bool {
-    if prefix == "/" {
-        return path.starts_with('/');
-    }
-
-    let trimmed_prefix = prefix.trim_end_matches('/');
-    path == trimmed_prefix || path.starts_with(prefix)
+fn path_segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|segment| !segment.is_empty())
 }
 
-fn build_relative_path(url: &Url, root: &Url, recursive: &RecursiveOptions) -> Result<PathBuf> {
-    let prefix = normalized_scope_prefix(root, recursive)?;
-    let path = url.path();
-    let stripped = if prefix == "/" {
-        path.trim_start_matches('/')
-    } else {
-        let trimmed_prefix = prefix.trim_end_matches('/');
-        if path == trimmed_prefix {
-            ""
-        } else {
-            path.strip_prefix(&prefix).unwrap_or_default()
+/// Path segments with percent-encoding removed, for comparison only: `~a`,
+/// `%7Ea`, and `%7ea` are one name, and `allowed_prefix` may be written
+/// unencoded. Splitting first keeps an encoded `%2F` inside its segment.
+fn decoded_segments(path: &str) -> impl Iterator<Item = Cow<'_, [u8]>> {
+    path_segments(path).map(|segment| urlencoding::decode_binary(segment.as_bytes()))
+}
+
+fn path_within_prefix(path: &str, prefix: &str) -> bool {
+    let mut path = decoded_segments(path);
+    decoded_segments(prefix).all(|expected| path.next() == Some(expected))
+}
+
+/// Whether two URLs differ only in how their paths are percent-encoded.
+fn same_resource(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            same_origin(&a, &b)
+                && a.query() == b.query()
+                && decoded_segments(a.path()).eq(decoded_segments(b.path()))
         }
-    };
+        _ => false,
+    }
+}
 
-    let candidate = if stripped.is_empty() {
-        path.rsplit('/').next().unwrap_or_default()
-    } else {
-        stripped
-    };
+/// `url` with the root's `user:pass@` added when it is on the root's origin.
+///
+/// reqwest moves URL credentials into a header and reports response URLs
+/// without them, so links resolved against a response would lose them.
+fn with_root_credentials(url: &Url, root: &Url) -> Url {
+    let mut url = url.clone();
+    if same_origin(&url, root) && url.username().is_empty() && url.password().is_none() {
+        // These only fail for URLs without a host, which http(s) rules out.
+        let _ = url.set_username(root.username());
+        let _ = url.set_password(root.password());
+    }
+    url
+}
 
-    if candidate.is_empty() || candidate.ends_with('/') {
+/// Remote path of a file below the scope prefix, percent-decoded.
+fn build_relative_path(url: &Url, root: &Url, recursive: &RecursiveOptions) -> Result<PathBuf> {
+    if url.path().ends_with('/') {
         return Err(EngineError::invalid_input(
             "root_url",
             format!("URL does not resolve to a file path: {}", url),
         ));
     }
 
+    let relative = path_below_prefix(url, root, recursive)?;
+    if !relative.as_os_str().is_empty() {
+        return Ok(relative);
+    }
+    // The prefix itself names the file (`allowed_prefix: "/pub/file.bin"`).
+    decode_relative_path(path_segments(url.path()).last(), url)
+}
+
+/// Remote path of `url` below the scope prefix; empty for the prefix itself.
+fn path_below_prefix(url: &Url, root: &Url, recursive: &RecursiveOptions) -> Result<PathBuf> {
+    let prefix = normalized_scope_prefix(root, recursive)?;
+    decode_relative_path(
+        path_segments(url.path()).skip(path_segments(&prefix).count()),
+        url,
+    )
+}
+
+fn decode_relative_path<'a>(
+    segments: impl IntoIterator<Item = &'a str>,
+    url: &Url,
+) -> Result<PathBuf> {
     // Percent-decode each segment so `my%20dir/file%20name.bin` lands on
     // disk as `my dir/file name.bin` (matching `add_http`). A decoded segment
     // must not smuggle a separator or NUL; `..` is caught below.
     let mut relative = PathBuf::new();
-    for segment in candidate.split('/') {
+    for segment in segments {
         let decoded = urlencoding::decode(segment)
             .map(|decoded| decoded.into_owned())
             .unwrap_or_else(|_| segment.to_string());
@@ -272,20 +359,12 @@ fn build_relative_path(url: &Url, root: &Url, recursive: &RecursiveOptions) -> R
         }
     }
 
-    if !recursive.preserve_paths {
-        // Flatten into the download root; colliding names surface through
-        // `insert_entry` (or are overwritten with `overwrite_existing`).
-        if let Some(file_name) = relative.file_name() {
-            relative = PathBuf::from(file_name);
-        }
-    }
-
     Ok(relative)
 }
 
 fn pattern_matches(pattern: &str, candidate: &str) -> bool {
-    let pattern = pattern.as_bytes();
-    let candidate = candidate.as_bytes();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let candidate: Vec<char> = candidate.chars().collect();
     let mut pattern_idx = 0usize;
     let mut candidate_idx = 0usize;
     let mut star_idx = None;
@@ -293,11 +372,11 @@ fn pattern_matches(pattern: &str, candidate: &str) -> bool {
 
     while candidate_idx < candidate.len() {
         if pattern_idx < pattern.len()
-            && (pattern[pattern_idx] == b'?' || pattern[pattern_idx] == candidate[candidate_idx])
+            && (pattern[pattern_idx] == '?' || pattern[pattern_idx] == candidate[candidate_idx])
         {
             pattern_idx += 1;
             candidate_idx += 1;
-        } else if pattern_idx < pattern.len() && pattern[pattern_idx] == b'*' {
+        } else if pattern_idx < pattern.len() && pattern[pattern_idx] == '*' {
             star_idx = Some(pattern_idx);
             pattern_idx += 1;
             backtrack_idx = candidate_idx;
@@ -310,7 +389,7 @@ fn pattern_matches(pattern: &str, candidate: &str) -> bool {
         }
     }
 
-    while pattern_idx < pattern.len() && pattern[pattern_idx] == b'*' {
+    while pattern_idx < pattern.len() && pattern[pattern_idx] == '*' {
         pattern_idx += 1;
     }
 
@@ -338,14 +417,41 @@ fn path_is_selected(relative_path: &Path, recursive: &RecursiveOptions) -> bool 
         .any(|pattern| pattern_matches(pattern, &candidate))
 }
 
+/// Whether an exclude pattern covers everything below `dir`, so the directory
+/// need not be requested: a pattern ending in `*` that matches `dir/` also
+/// matches `dir/` followed by anything.
+fn subtree_is_excluded(dir: &Path, recursive: &RecursiveOptions) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let candidate = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+    recursive
+        .exclude_patterns
+        .iter()
+        .any(|pattern| pattern.ends_with('*') && pattern_matches(pattern, &candidate))
+}
+
 fn insert_entry(
     discovered: &mut BTreeMap<String, RecursiveEntry>,
-    entry: RecursiveEntry,
+    mut entry: RecursiveEntry,
     recursive: &RecursiveOptions,
 ) -> Result<()> {
+    if !recursive.preserve_paths {
+        // Flatten into the download root. Done here, after the caller has
+        // matched include/exclude patterns against the full remote path;
+        // colliding names are handled like any other collision below.
+        if let Some(file_name) = entry.relative_path.file_name() {
+            entry.relative_path = PathBuf::from(file_name);
+        }
+    }
+
     let key = entry.relative_path.to_string_lossy().to_string();
     match discovered.get(&key).map(|existing| existing.url.clone()) {
-        Some(existing_url) if existing_url == entry.url => Ok(()),
+        Some(existing_url)
+            if existing_url == entry.url || same_resource(&existing_url, &entry.url) =>
+        {
+            Ok(())
+        }
         Some(existing_url) if recursive.overwrite_existing => {
             tracing::debug!(
                 "Overwriting recursive entry mapping {} -> {} (was {})",
@@ -367,21 +473,231 @@ fn insert_entry(
     }
 }
 
-fn extract_links(html: &str) -> Vec<String> {
-    let document = Html::parse_document(html);
-    let selector = Selector::parse("a[href]").expect("static selector should parse");
+/// A local path cannot be a file and the directory of another file at once
+/// (`/a` next to `/a/b`), so treat that like any other path collision.
+fn resolve_file_directory_conflicts(
+    discovered: &mut BTreeMap<String, RecursiveEntry>,
+    recursive: &RecursiveOptions,
+) -> Result<()> {
+    let mut blocked = Vec::new();
+    for (key, entry) in discovered.iter() {
+        let dir = format!("{}{}", key, MAIN_SEPARATOR);
+        let Some((_, nested)) = discovered
+            .range(dir.clone()..)
+            .next()
+            .filter(|(nested_key, _)| nested_key.starts_with(&dir))
+        else {
+            continue;
+        };
+        if !recursive.overwrite_existing {
+            return Err(EngineError::AlreadyExists(format!(
+                "{} is both the file {} and a directory containing {}",
+                key, entry.url, nested.url
+            )));
+        }
+        blocked.push(key.clone());
+    }
 
-    document
-        .select(&selector)
-        .filter_map(|node| node.value().attr("href"))
-        .map(ToOwned::to_owned)
-        .collect()
+    for key in blocked {
+        tracing::warn!(
+            "Dropping recursive entry {}: other files need a directory of that name",
+            key
+        );
+        discovered.remove(&key);
+    }
+    Ok(())
+}
+
+/// Decode a page as UTF-8, reading each byte that is not valid UTF-8 as
+/// Windows-1252 (what browsers use for `ISO-8859-1` and undeclared pages).
+/// Replacement characters would turn such links into URLs that do not exist.
+fn decode_html(body: &[u8]) -> String {
+    #[rustfmt::skip]
+    const HIGH_CONTROLS: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+
+    let mut text = String::with_capacity(body.len());
+    for chunk in body.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|&byte| match byte {
+            0x80..=0x9f => HIGH_CONTROLS[usize::from(byte - 0x80)],
+            _ => char::from(byte),
+        }));
+    }
+    text
+}
+
+fn is_html_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+/// Offset just past the comment whose `--` starts `rest` (the text after `<!`).
+fn comment_end(rest: &str) -> usize {
+    let mut from = 0;
+    while let Some(found) = rest[from..].find("--") {
+        let dashes = from + found;
+        let tail = &rest[dashes + 2..];
+        if tail.starts_with('>') {
+            return dashes + 3;
+        }
+        // The opening dashes can take part in `-->` but not in `--!>`.
+        if dashes >= 2 && tail.starts_with("!>") {
+            return dashes + 4;
+        }
+        from = dashes + 1;
+    }
+    rest.len()
+}
+
+/// Offset of the end tag closing the raw-text element `name`, whose content
+/// starts at `from`.
+fn raw_text_end(html: &str, mut from: usize, name: &str) -> usize {
+    while let Some(found) = html[from..].find("</") {
+        let end_tag = from + found;
+        from = end_tag + 2;
+        let tail = &html.as_bytes()[from..];
+        if tail.len() > name.len()
+            && tail[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && (is_html_space(tail[name.len()]) || matches!(tail[name.len()], b'/' | b'>'))
+        {
+            return end_tag;
+        }
+    }
+    html.len()
+}
+
+/// Scan the tag whose name starts at `start`. Returns the name, the source
+/// text of its first `href` value (quotes included), and the offset past the
+/// closing `>`, or `None` if the page ends inside the tag.
+fn scan_tag(html: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+    fn until(bytes: &[u8], from: usize, stop: impl Fn(u8) -> bool) -> Option<usize> {
+        let found = bytes[from..].iter().position(|&byte| stop(byte))?;
+        Some(from + found)
+    }
+
+    let bytes = html.as_bytes();
+    let mut pos = until(bytes, start, |b| {
+        is_html_space(b) || matches!(b, b'/' | b'>')
+    })?;
+    let name = &html[start..pos];
+    let mut href = None;
+
+    loop {
+        pos = until(bytes, pos, |b| !is_html_space(b) && b != b'/')?;
+        if bytes[pos] == b'>' {
+            return Some((name, href, pos + 1));
+        }
+
+        // A leading `=` belongs to the attribute name, hence `pos + 1`.
+        let attribute = pos;
+        pos = until(bytes, pos + 1, |b| {
+            is_html_space(b) || matches!(b, b'/' | b'>' | b'=')
+        })?;
+        let is_href = html[attribute..pos].eq_ignore_ascii_case("href");
+
+        pos = until(bytes, pos, |b| !is_html_space(b))?;
+        let mut value = pos..pos;
+        if bytes[pos] == b'=' {
+            let from = until(bytes, pos + 1, |b| !is_html_space(b))?;
+            pos = match bytes[from] {
+                quote @ (b'"' | b'\'') => until(bytes, from + 1, |b| b == quote)? + 1,
+                _ => until(bytes, from, |b| is_html_space(b) || b == b'>')?,
+            };
+            value = from..pos;
+        }
+        if is_href && href.is_none() {
+            href = Some(&html[value]);
+        }
+    }
+}
+
+/// Reduce a page to its `<a href>` and `<base href>` tags, in order.
+///
+/// Building the full HTML tree takes time quadratic in the nesting depth and
+/// in the number of attributes on a tag, so one hostile page under the size
+/// cap could pin a runtime thread for minutes. This pass is linear; the HTML
+/// parser then only has to decode the attribute values it leaves.
+///
+/// `<noscript>` is treated as ordinary markup because discovery never runs
+/// scripts.
+fn link_tags(html: &str) -> String {
+    let mut tags = String::new();
+    let mut pos = 0;
+    while let Some(found) = html[pos..].find('<') {
+        pos += found + 1;
+        let rest = &html[pos..];
+        let is_end_tag = rest.starts_with('/');
+        let name_start = pos + usize::from(is_end_tag);
+
+        if rest.starts_with("!--") {
+            pos += 1 + comment_end(&rest[1..]);
+        } else if html[name_start..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let Some((name, href, end)) = scan_tag(html, name_start) else {
+                break;
+            };
+            pos = end;
+            if is_end_tag {
+                continue;
+            }
+            match (name.to_ascii_lowercase().as_str(), href) {
+                ("a", Some(href)) => tags.push_str(&format!("<a href={href} ></a>")),
+                ("base", Some(href)) => tags.push_str(&format!("<base href={href} >")),
+                (
+                    "script" | "style" | "title" | "textarea" | "xmp" | "iframe" | "noembed"
+                    | "noframes",
+                    _,
+                ) => pos = raw_text_end(html, pos, name),
+                ("plaintext", _) => break,
+                _ => {}
+            }
+        } else if rest.starts_with(['!', '?', '/']) {
+            // Doctype, processing instruction, or malformed end tag.
+            pos = html[pos..]
+                .find('>')
+                .map_or(html.len(), |end| pos + end + 1);
+        }
+    }
+    tags
+}
+
+/// The page's first `<base href>`, if any, and every `<a href>` in order.
+fn extract_links(html: &str) -> (Option<String>, Vec<String>) {
+    let document = Html::parse_document(&link_tags(html));
+    let selector = Selector::parse("a[href], base[href]").expect("static selector should parse");
+
+    let mut base = None;
+    let mut links = Vec::new();
+    for node in document.select(&selector) {
+        let Some(href) = node.value().attr("href") else {
+            continue;
+        };
+        if node.value().name() == "a" {
+            links.push(href.to_owned());
+        } else if base.is_none() {
+            base = Some(href.to_owned());
+        }
+    }
+    (base, links)
+}
+
+/// Whether a `Content-Encoding` names a real compression. Servers also put
+/// harmless nonsense there (`none`, `utf-8`) on pages that are plain text.
+fn is_compressed(content_encoding: &str) -> bool {
+    content_encoding.split(',').any(|coding| {
+        matches!(
+            coding.trim().to_ascii_lowercase().as_str(),
+            "gzip" | "x-gzip" | "deflate" | "br" | "zstd" | "compress" | "x-compress"
+        )
+    })
 }
 
 async fn fetch_discovery_response(
     http: &HttpDownloader,
     url: &Url,
     options: &DownloadOptions,
+    scope: &RedirectScope,
 ) -> Result<DiscoveryResponse> {
     let user_agent = options
         .user_agent
@@ -414,7 +730,9 @@ async fn fetch_discovery_response(
                 }
             }
 
-            let mut response = request.send().await?.error_for_status()?;
+            let mut response = scoped(Some(scope), request.send())
+                .await?
+                .error_for_status()?;
             let final_url = response.url().clone();
             let content_type = response
                 .headers()
@@ -437,6 +755,27 @@ async fn fetch_discovery_response(
                     html: None,
                     size_hint,
                 });
+            }
+
+            if final_url.as_str().len() > MAX_BASE_URL_LEN {
+                return Err(EngineError::ResourceLimit {
+                    resource: "recursive_page_url_bytes",
+                    limit: MAX_BASE_URL_LEN,
+                });
+            }
+
+            // Compressed bytes would parse as a page without links and end
+            // up as a successful but empty discovery.
+            if let Some(encoding) = response
+                .headers()
+                .get(reqwest::header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| is_compressed(value))
+            {
+                return Err(EngineError::protocol(
+                    ProtocolErrorKind::InvalidResponse,
+                    format!("unsupported Content-Encoding on a discovery page: {encoding}"),
+                ));
             }
 
             if let Some(length) = size_hint {
@@ -463,7 +802,7 @@ async fn fetch_discovery_response(
 
             Ok(DiscoveryResponse {
                 final_url,
-                html: Some(String::from_utf8_lossy(&body).into_owned()),
+                html: Some(decode_html(&body)),
                 size_hint,
             })
         }
@@ -478,7 +817,7 @@ pub(crate) async fn discover(
     options: &DownloadOptions,
     recursive: &RecursiveOptions,
 ) -> Result<RecursiveManifest> {
-    let parsed_url = normalize_url(
+    let mut root = normalize_url(
         root_url,
         &Url::parse(root_url)
             .map_err(|e| EngineError::invalid_input("root_url", format!("Invalid URL: {}", e)))?,
@@ -491,24 +830,28 @@ pub(crate) async fn discover(
         ));
     }
 
-    let _scope_prefix = normalized_scope_prefix(&parsed_url, recursive)?;
-    if !is_url_in_scope(&parsed_url, &parsed_url, recursive, 0) {
+    let _scope_prefix = normalized_scope_prefix(&root, recursive)?;
+    if !is_url_in_scope(&root, &root, recursive, 0) {
         return Err(EngineError::invalid_input(
             "root_url",
             "root URL is outside the configured recursive scope",
         ));
     }
 
-    let mut queue = VecDeque::from([(parsed_url.clone(), 0usize)]);
+    let mut queue = VecDeque::from([(root.clone(), 0usize)]);
     // Every page ever enqueued (fetched or not): dedup happens at enqueue
     // time so the frontier itself is bounded by MAX_DISCOVERED_PAGES.
-    let mut seen_pages: HashSet<String> = HashSet::from([parsed_url.as_str().to_string()]);
+    let mut seen_pages: HashSet<String> = HashSet::from([root.as_str().to_string()]);
     let mut discovered: BTreeMap<String, RecursiveEntry> = BTreeMap::new();
+    // URLs, without the trailing slash, of directories whose listing was read.
+    let mut listed_directories: HashSet<String> = HashSet::new();
     let mut pages_truncated = false;
-    // Fetches run with bounded concurrency; responses are processed (and new
-    // pages enqueued) one at a time on this task, so manifest construction
-    // stays deterministic. On error the unfinished fetches are dropped.
-    let mut in_flight = FuturesUnordered::new();
+    // Fetches run with bounded concurrency, but responses are processed (and
+    // new pages enqueued) in queue order. That keeps the crawl breadth-first,
+    // so each page is reached at its smallest depth and neither the manifest
+    // nor what a limit cuts off depends on which response arrives first. On
+    // error the unfinished fetches are dropped.
+    let mut in_flight = FuturesOrdered::new();
 
     'crawl: loop {
         // Fill available fetch slots from the BFS queue.
@@ -517,10 +860,12 @@ pub(crate) async fn discover(
                 break;
             };
 
-            in_flight.push(async move {
+            let request_url = with_root_credentials(&current_url, &root);
+            let scope = RedirectScope::for_root(&root, recursive)?;
+            in_flight.push_back(async move {
                 let response = match tokio::time::timeout(
                     PAGE_FETCH_TIMEOUT,
-                    fetch_discovery_response(http, &current_url, options),
+                    fetch_discovery_response(http, &request_url, options, &scope),
                 )
                 .await
                 {
@@ -542,20 +887,36 @@ pub(crate) async fn discover(
         };
         let response = match response {
             Ok(response) => response,
-            // A dead root is a real error; a failing nested page only loses
-            // its own subtree, so log it and keep crawling.
-            Err(err) if depth == 0 => return Err(err),
+            // A dead root is a real error, and so is a redirect out of the
+            // scope; a page that merely fails only loses its own subtree, so
+            // log it and keep crawling.
+            Err(err) if depth == 0 || matches!(err, EngineError::InvalidInput { .. }) => {
+                return Err(err)
+            }
             Err(err) => {
                 tracing::warn!("Skipping recursive discovery page {}: {}", current_url, err);
                 continue;
             }
         };
 
-        if !is_url_in_scope(&response.final_url, &parsed_url, recursive, depth) {
+        if !is_url_in_scope(&response.final_url, &root, recursive, depth) {
             return Err(EngineError::invalid_input(
                 "root_url",
                 format!("redirect escaped recursive scope: {}", response.final_url),
             ));
+        }
+
+        // `/pub` redirecting to `/pub/` means the root is that directory. Its
+        // scope prefix must then be `/pub/`; the prefix guessed from `/pub`
+        // is the parent, and "Parent Directory" links would crawl all of it.
+        if depth == 0
+            && recursive.allowed_prefix.is_none()
+            && !root.path().ends_with('/')
+            && response.final_url.path().ends_with('/')
+            && decoded_segments(root.path()).eq(decoded_segments(response.final_url.path()))
+        {
+            root = with_root_credentials(&response.final_url, &root);
+            seen_pages.insert(response.final_url.as_str().to_string());
         }
 
         if let Some(html) = response.html {
@@ -563,8 +924,20 @@ pub(crate) async fn discover(
                 continue;
             }
 
-            for link in extract_links(&html) {
-                let normalized = match normalize_url(&link, &response.final_url) {
+            if response.final_url.path().ends_with('/') {
+                let mut directory = with_root_credentials(&response.final_url, &root);
+                directory.set_query(None);
+                listed_directories.insert(directory.as_str().trim_end_matches('/').to_string());
+            }
+
+            let (base_href, links) = extract_links(&html);
+            let base_url = base_href
+                .and_then(|href| normalize_url(&href, &response.final_url).ok())
+                .filter(|base| base.as_str().len() <= MAX_BASE_URL_LEN)
+                .unwrap_or_else(|| response.final_url.clone());
+
+            for link in links {
+                let normalized = match normalize_url(&link, &base_url) {
                     Ok(url) => url,
                     Err(err) => {
                         tracing::debug!("Skipping malformed discovery link '{}': {}", link, err);
@@ -572,15 +945,33 @@ pub(crate) async fn discover(
                     }
                 };
 
-                if !is_url_in_scope(&normalized, &parsed_url, recursive, depth + 1) {
+                if !is_url_in_scope(&normalized, &root, recursive, depth + 1) {
                     continue;
                 }
 
-                if normalized.path().ends_with('/') {
+                let is_directory = normalized.path().ends_with('/');
+                let mapped = if is_directory {
+                    path_below_prefix(&normalized, &root, recursive)
+                } else {
+                    build_relative_path(&normalized, &root, recursive)
+                };
+                let relative_path = match mapped {
+                    Ok(relative_path) => relative_path,
+                    // One odd name (`a%2Fb`) must not cost the whole mirror.
+                    Err(err) => {
+                        tracing::warn!("Skipping discovery link '{}': {}", link, err);
+                        continue;
+                    }
+                };
+
+                if is_directory {
                     // A directory page at `max_depth` would be fetched but
                     // never parsed (its links would exceed the depth), so
                     // don't spend a request or a page-budget slot on it.
                     if depth + 1 >= recursive.max_depth || pages_truncated {
+                        continue;
+                    }
+                    if subtree_is_excluded(&relative_path, recursive) {
                         continue;
                     }
                     // Autoindex sort links (`?C=N;O=D`, ...) address the same
@@ -604,7 +995,6 @@ pub(crate) async fn discover(
                     continue;
                 }
 
-                let relative_path = build_relative_path(&normalized, &parsed_url, recursive)?;
                 if !path_is_selected(&relative_path, recursive) {
                     continue;
                 }
@@ -620,7 +1010,7 @@ pub(crate) async fn discover(
                 insert_entry(
                     &mut discovered,
                     RecursiveEntry {
-                        url: normalized.to_string(),
+                        url: with_root_credentials(&normalized, &root).to_string(),
                         relative_path,
                         size_hint: None,
                     },
@@ -628,7 +1018,14 @@ pub(crate) async fn discover(
                 )?;
             }
         } else {
-            let relative_path = build_relative_path(&response.final_url, &parsed_url, recursive)?;
+            let relative_path = match build_relative_path(&response.final_url, &root, recursive) {
+                Ok(relative_path) => relative_path,
+                Err(err) if depth == 0 => return Err(err),
+                Err(err) => {
+                    tracing::warn!("Skipping recursive discovery page {}: {}", current_url, err);
+                    continue;
+                }
+            };
             if !path_is_selected(&relative_path, recursive) {
                 continue;
             }
@@ -644,7 +1041,7 @@ pub(crate) async fn discover(
             insert_entry(
                 &mut discovered,
                 RecursiveEntry {
-                    url: response.final_url.to_string(),
+                    url: with_root_credentials(&response.final_url, &root).to_string(),
                     relative_path,
                     size_hint: response.size_hint,
                 },
@@ -653,8 +1050,13 @@ pub(crate) async fn discover(
         }
     }
 
+    // `releases` next to a listed `releases/` is that same directory; as a
+    // file it would hold the listing's HTML and block the directory on disk.
+    discovered.retain(|_, entry| !listed_directories.contains(&entry.url));
+    resolve_file_directory_conflicts(&mut discovered, recursive)?;
+
     Ok(RecursiveManifest {
-        root_url: parsed_url.to_string(),
+        root_url: root.to_string(),
         entries: discovered.into_values().collect(),
     })
 }
@@ -1579,5 +1981,540 @@ mod tests {
             .map(|entry| entry.relative_path.to_string_lossy().to_string())
             .collect();
         assert_eq!(paths, vec!["ok.txt"]);
+    }
+
+    fn html_response(body: impl Into<Vec<u8>>) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("Content-Type", "text/html")
+            .set_body_bytes(body)
+    }
+
+    fn links_page(links: &[&str]) -> ResponseTemplate {
+        html_response(
+            links
+                .iter()
+                .map(|link| format!(r#"<a href="{link}">x</a>"#))
+                .collect::<String>(),
+        )
+    }
+
+    async fn mount_page(server: &MockServer, route: &str, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(response)
+            .mount(server)
+            .await;
+    }
+
+    /// Run a discovery and return `(relative path, URL)` pairs.
+    async fn try_discover(
+        root: &str,
+        recursive: &RecursiveOptions,
+    ) -> crate::Result<Vec<(String, String)>> {
+        let temp_dir = TempDir::new().unwrap();
+        let engine = create_engine(&temp_dir).await;
+        let manifest = engine
+            .discover_http_recursive(root, &DownloadOptions::default(), recursive)
+            .await?;
+        Ok(manifest
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let relative = entry.relative_path.to_string_lossy().replace('\\', "/");
+                (relative, entry.url)
+            })
+            .collect())
+    }
+
+    async fn discover_paths(root: &str, recursive: &RecursiveOptions) -> Vec<String> {
+        try_discover(root, recursive)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(relative, _)| relative)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn discover_resolves_links_against_base_href() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            html_response(
+                r#"<html><head><base href="/pub/files/"></head>
+                   <body><a href="a.bin">a</a></body></html>"#,
+            ),
+        )
+        .await;
+
+        let entries = try_discover(
+            &format!("{}/pub/", server.uri()),
+            &RecursiveOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![(
+                "files/a.bin".to_string(),
+                format!("{}/pub/files/a.bin", server.uri())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_base_href_is_ignored() {
+        let server = MockServer::start().await;
+        let base = format!(
+            r#"<base href="/pub/{}/"><a href="a.bin">a</a>"#,
+            "b".repeat(20_000)
+        );
+        mount_page(&server, "/pub/", html_response(base)).await;
+        assert_eq!(
+            discover_paths(
+                &format!("{}/pub/", server.uri()),
+                &RecursiveOptions::default()
+            )
+            .await,
+            vec!["a.bin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_reads_links_inside_noscript() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            html_response(r#"<body><noscript><a href="a.bin">a</a></noscript></body>"#),
+        )
+        .await;
+        assert_eq!(
+            discover_paths(
+                &format!("{}/pub/", server.uri()),
+                &RecursiveOptions::default()
+            )
+            .await,
+            vec!["a.bin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn slashless_directory_root_does_not_widen_the_scope() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub",
+            ResponseTemplate::new(301).insert_header("Location", "/pub/"),
+        )
+        .await;
+        mount_page(&server, "/pub/", links_page(&["../", "a.bin"])).await;
+        mount_page(&server, "/", links_page(&["pub/", "secret.bin"])).await;
+
+        let temp_dir = TempDir::new().unwrap();
+        let engine = create_engine(&temp_dir).await;
+        let manifest = engine
+            .discover_http_recursive(
+                &format!("{}/pub", server.uri()),
+                &DownloadOptions::default(),
+                &RecursiveOptions::default(),
+            )
+            .await
+            .unwrap();
+        let paths: Vec<_> = manifest
+            .entries
+            .iter()
+            .map(|entry| entry.relative_path.clone())
+            .collect();
+        assert_eq!(paths, vec![PathBuf::from("a.bin")]);
+        // The engine derives the children's redirect scope from this URL.
+        assert_eq!(manifest.root_url, format!("{}/pub/", server.uri()));
+    }
+
+    #[tokio::test]
+    async fn discover_keeps_root_url_credentials_for_nested_pages_and_files() {
+        let server = MockServer::start().await;
+        // base64("user:pass")
+        let auth = "Basic dXNlcjpwYXNz";
+        for (route, links) in [
+            ("/pub/", vec!["sub/", "/pub/abs.bin", "top.bin"]),
+            ("/pub/sub/", vec!["nested.bin"]),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .and(header("authorization", auth))
+                .respond_with(links_page(&links))
+                .mount(&server)
+                .await;
+        }
+
+        let authority = server.address().to_string();
+        let entries = try_discover(
+            &format!("http://user:pass@{authority}/pub/"),
+            &RecursiveOptions::default(),
+        )
+        .await
+        .unwrap();
+        let expected: Vec<_> = ["abs.bin", "sub/nested.bin", "top.bin"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    format!("http://user:pass@{authority}/pub/{name}"),
+                )
+            })
+            .collect();
+        assert_eq!(entries, expected);
+    }
+
+    #[tokio::test]
+    async fn root_url_credentials_stay_on_the_root_origin() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            links_page(&["http://other.invalid/pub/x.bin"]),
+        )
+        .await;
+        let entries = try_discover(
+            &format!("http://user:pass@{}/pub/", server.address()),
+            &RecursiveOptions {
+                same_host_only: false,
+                ..RecursiveOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![(
+                "x.bin".to_string(),
+                "http://other.invalid/pub/x.bin".to_string()
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn equivalent_percent_encodings_are_one_file() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            links_page(&["a~b.bin", "a%7Eb.bin", "a%7eb.bin", "c%2b.bin", "c+.bin"]),
+        )
+        .await;
+        assert_eq!(
+            discover_paths(
+                &format!("{}/pub/", server.uri()),
+                &RecursiveOptions::default()
+            )
+            .await,
+            vec!["a~b.bin", "c+.bin"]
+        );
+    }
+
+    #[test]
+    fn scope_compares_decoded_path_segments() {
+        let recursive = RecursiveOptions::default();
+        let root = Url::parse("https://example.com/~user/[x]/").unwrap();
+        for in_scope in [
+            "https://example.com/~user/[x]/a.bin",
+            "https://example.com/%7Euser/%5Bx%5D/a.bin",
+            "https://example.com/%7euser/%5bx%5d/a.bin",
+        ] {
+            let url = Url::parse(in_scope).unwrap();
+            assert!(is_url_in_scope(&url, &root, &recursive, 1), "{in_scope}");
+            assert_eq!(
+                build_relative_path(&url, &root, &recursive).unwrap(),
+                PathBuf::from("a.bin"),
+                "{in_scope}"
+            );
+        }
+        // An encoded separator never counts as one.
+        let url = Url::parse("https://example.com/~user%2F[x]/a.bin").unwrap();
+        assert!(!is_url_in_scope(&url, &root, &recursive, 1));
+    }
+
+    #[test]
+    fn allowed_prefix_may_be_written_unencoded() {
+        let root = Url::parse("https://example.com/my files/été/").unwrap();
+        let recursive = RecursiveOptions {
+            allowed_prefix: Some("/my files/".to_string()),
+            ..RecursiveOptions::default()
+        };
+        let url = root.join("a.bin").unwrap();
+        assert!(is_url_in_scope(&url, &root, &recursive, 1));
+        assert_eq!(
+            build_relative_path(&url, &root, &recursive).unwrap(),
+            PathBuf::from("été/a.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn one_unmappable_link_does_not_abort_discovery() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            links_page(&["group%2Fproject", "back%5Cslash.txt", "ok.bin", "..%2Fup/"]),
+        )
+        .await;
+        // A server that decodes `%2F` before routing would list the parent.
+        mount_page(&server, "/pub/..%2Fup/", links_page(&["leak.bin"])).await;
+        assert_eq!(
+            discover_paths(
+                &format!("{}/pub/", server.uri()),
+                &RecursiveOptions::default()
+            )
+            .await,
+            vec!["ok.bin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn slashless_link_to_a_crawled_directory_is_not_a_file() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            links_page(&["/pub", "releases", "releases/", "top.bin"]),
+        )
+        .await;
+        mount_page(
+            &server,
+            "/pub/releases/",
+            links_page(&["/pub", "/pub/releases", "app.bin"]),
+        )
+        .await;
+        assert_eq!(
+            discover_paths(
+                &format!("{}/pub/", server.uri()),
+                &RecursiveOptions::default()
+            )
+            .await,
+            vec!["releases/app.bin", "top.bin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn file_that_is_also_a_directory_is_a_collision() {
+        let server = MockServer::start().await;
+        // `a-z.bin` sorts between `a` and `a/b.bin`.
+        mount_page(&server, "/pub/", links_page(&["a", "a-z.bin", "a/b/c.bin"])).await;
+        let root = format!("{}/pub/", server.uri());
+
+        let err = try_discover(&root, &RecursiveOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::AlreadyExists(_)), "{err}");
+
+        let overwrite = RecursiveOptions {
+            overwrite_existing: true,
+            ..RecursiveOptions::default()
+        };
+        assert_eq!(
+            discover_paths(&root, &overwrite).await,
+            vec!["a-z.bin", "a/b/c.bin"]
+        );
+    }
+
+    #[tokio::test]
+    async fn patterns_see_the_remote_path_when_flattening() {
+        let server = MockServer::start().await;
+        mount_page(&server, "/pub/", links_page(&["private/", "public/"])).await;
+        mount_page(&server, "/pub/private/", links_page(&["secret.bin"])).await;
+        mount_page(&server, "/pub/public/", links_page(&["open.bin"])).await;
+        let root = format!("{}/pub/", server.uri());
+
+        let exclude = RecursiveOptions {
+            preserve_paths: false,
+            exclude_patterns: vec!["private/*".to_string()],
+            ..RecursiveOptions::default()
+        };
+        assert_eq!(discover_paths(&root, &exclude).await, vec!["open.bin"]);
+
+        let include = RecursiveOptions {
+            preserve_paths: false,
+            include_patterns: vec!["private/*".to_string()],
+            ..RecursiveOptions::default()
+        };
+        assert_eq!(discover_paths(&root, &include).await, vec!["secret.bin"]);
+    }
+
+    #[test]
+    fn question_mark_matches_one_character_not_one_byte() {
+        assert!(pattern_matches("caf?.txt", "café.txt"));
+        assert!(!pattern_matches("caf??.txt", "café.txt"));
+    }
+
+    #[tokio::test]
+    async fn excluded_directories_are_not_requested() {
+        let server = MockServer::start().await;
+        mount_page(&server, "/pub/", links_page(&["private/", "a.bin"])).await;
+        // Typical access control: bounce to a login page outside the root.
+        Mock::given(method("GET"))
+            .and(path("/pub/private/"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/login"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        mount_page(&server, "/login", html_response("login")).await;
+
+        let recursive = RecursiveOptions {
+            exclude_patterns: vec!["private/*".to_string()],
+            ..RecursiveOptions::default()
+        };
+        assert_eq!(
+            discover_paths(&format!("{}/pub/", server.uri()), &recursive).await,
+            vec!["a.bin"]
+        );
+    }
+
+    #[test]
+    fn only_patterns_covering_a_whole_subtree_prune_it() {
+        let recursive = |pattern: &str| RecursiveOptions {
+            exclude_patterns: vec![pattern.to_string()],
+            ..RecursiveOptions::default()
+        };
+        let dir = Path::new("private");
+        for pattern in ["private/*", "private*", "*", "*/*"] {
+            assert!(super::subtree_is_excluded(dir, &recursive(pattern)));
+        }
+        for pattern in ["private", "private/", "private/*.txt", "*.bin", "other/*"] {
+            assert!(!super::subtree_is_excluded(dir, &recursive(pattern)));
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_does_not_depend_on_response_timing() {
+        let server = MockServer::start().await;
+        // `shared/` is two levels down via `slow/` and three via `fast/mid/`;
+        // only the short route leaves enough depth for `shared/leaf/`.
+        mount_page(&server, "/pub/", links_page(&["slow/", "fast/"])).await;
+        mount_page(
+            &server,
+            "/pub/slow/",
+            links_page(&["/pub/shared/"]).set_delay(Duration::from_millis(250)),
+        )
+        .await;
+        mount_page(&server, "/pub/fast/", links_page(&["mid/"])).await;
+        mount_page(&server, "/pub/fast/mid/", links_page(&["/pub/shared/"])).await;
+        mount_page(&server, "/pub/shared/", links_page(&["leaf/"])).await;
+        mount_page(&server, "/pub/shared/leaf/", links_page(&["deep.bin"])).await;
+
+        for max_discovery_concurrency in [1, 4] {
+            let recursive = RecursiveOptions {
+                max_depth: 4,
+                max_discovery_concurrency,
+                ..RecursiveOptions::default()
+            };
+            assert_eq!(
+                discover_paths(&format!("{}/pub/", server.uri()), &recursive).await,
+                vec!["shared/leaf/deep.bin"],
+                "concurrency {max_discovery_concurrency}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_utf8_pages_are_decoded_as_windows_1252() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "text/html; charset=ISO-8859-1")
+                .set_body_bytes(b"<a href=\"caf\xe9 \x80.txt\">x</a>".to_vec()),
+        )
+        .await;
+        let entries = try_discover(
+            &format!("{}/pub/", server.uri()),
+            &RecursiveOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![(
+                "café €.txt".to_string(),
+                format!("{}/pub/caf%C3%A9%20%E2%82%AC.txt", server.uri())
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn compressed_root_page_is_an_error_not_an_empty_manifest() {
+        let server = MockServer::start().await;
+        mount_page(
+            &server,
+            "/pub/",
+            html_response(vec![0x1f, 0x8b, 0x08, 0x00]).insert_header("Content-Encoding", "gzip"),
+        )
+        .await;
+        let err = try_discover(
+            &format!("{}/pub/", server.uri()),
+            &RecursiveOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("gzip"), "{err}");
+    }
+
+    #[test]
+    fn hostile_markup_is_scanned_in_linear_time() {
+        let start = std::time::Instant::now();
+        let nested = format!("{}<a href=x>x</a>", "<div>".repeat(20_000));
+        assert_eq!(super::extract_links(&nested).1, vec!["x"]);
+        let attributes = (0..20_000).map(|i| format!("a{i}=1 ")).collect::<String>();
+        let wide = format!("<a {attributes} href=y>y</a>");
+        assert_eq!(super::extract_links(&wide).1, vec!["y"]);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn extract_links_follows_html_tokenization() {
+        let html = r#"<!doctype html><title><a href="title"></title>
+            <!-- <a href="comment"> --><!--><a href='single "quoted"'>1</a>
+            <script>"<a href='script'>"</SCRIPT ><A class="a>b" HREF = "x&amp;y">2</A>
+            <a href=dir/>3</a><a data-href="no">4</a><a href="first" href="second">5</a>
+            <base target="_blank"><base href="b1/"><base href="b2/">
+            <a href="unterminated"#;
+        let (base, links) = super::extract_links(html);
+        assert_eq!(base.as_deref(), Some("b1/"));
+        assert_eq!(links, vec!["single \"quoted\"", "x&y", "dir/", "first"]);
+    }
+
+    #[test]
+    fn only_real_compressions_reject_a_page() {
+        for encoding in ["gzip", "identity, BR", " zstd "] {
+            assert!(super::is_compressed(encoding), "{encoding}");
+        }
+        for encoding in ["", "identity", "none", "utf-8"] {
+            assert!(!super::is_compressed(encoding), "{encoding}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_with_oversized_urls_are_skipped() {
+        let server = MockServer::start().await;
+        // Each short link on this page would become a 20 KB entry URL.
+        let dir = "d".repeat(20_000);
+        mount_page(
+            &server,
+            "/pub/",
+            links_page(&[&format!("{dir}/"), "ok.bin"]),
+        )
+        .await;
+        mount_page(&server, &format!("/pub/{dir}/"), links_page(&["1", "2"])).await;
+        assert_eq!(
+            discover_paths(
+                &format!("{}/pub/", server.uri()),
+                &RecursiveOptions::default()
+            )
+            .await,
+            vec!["ok.bin"]
+        );
     }
 }

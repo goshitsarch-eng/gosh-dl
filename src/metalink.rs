@@ -210,11 +210,13 @@ fn parse_file(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Result<Meta
 ///
 /// Returns one [`MetalinkFile`] per `<file>` element. The whole document is
 /// rejected with an error if it is not valid XML, is not rooted at
-/// `<metalink>`, or contains a file whose `name` attribute is missing, empty,
-/// absolute, or contains `..` components.
+/// `<metalink>`, is a Metalink 3 document, contains a file whose `name`
+/// attribute is missing, empty, absolute, or contains `..` components, or
+/// names the same file twice.
 pub fn parse_metalink(xml: &[u8]) -> Result<Vec<MetalinkFile>> {
+    // Not `trim_text`: that trims every text chunk, so it also drops the
+    // spaces next to an entity (`Rock &amp; Roll`). `read_leaf_text` trims.
     let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(true);
 
     let mut files = Vec::new();
     let mut saw_root = false;
@@ -233,6 +235,12 @@ pub fn parse_metalink(xml: &[u8]) -> Result<Vec<MetalinkFile>> {
                     saw_root = true;
                 } else if e.local_name().as_ref() == "file" {
                     files.push(parse_file(&mut reader, &e)?);
+                } else if e.local_name().as_ref() == "files" {
+                    // Only the older format wraps its <file> elements. Skipping
+                    // it as unknown would report success with nothing to add.
+                    return Err(parse_error(
+                        "Metalink 3 documents are not supported; use Metalink 4 (RFC 5854)",
+                    ));
                 } else {
                     // <published>, <generator>, <origin>, unknown elements...
                     reader.read_to_end(e.name()).map_err(xml_error)?;
@@ -274,10 +282,15 @@ pub fn parse_metalink(xml: &[u8]) -> Result<Vec<MetalinkFile>> {
         return Err(parse_error("unclosed <metalink> root element"));
     }
     // Two <file> elements with the same name would become two concurrent
-    // downloads writing the same `.part` file.
+    // downloads writing the same `.part` file. Compare paths, not spelling:
+    // `x`, `./x`, and `d//x`, `d/x` are equal.
     let mut names = std::collections::HashSet::new();
     for file in &files {
-        if !names.insert(file.name.as_str()) {
+        let path: std::path::PathBuf = std::path::Path::new(&file.name)
+            .components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
+            .collect();
+        if !names.insert(path) {
             return Err(parse_error(format!(
                 "duplicate file name in metalink: {}",
                 file.name
@@ -552,5 +565,46 @@ mod tests {
         )
         .unwrap();
         assert!(files[0].checksum.is_none());
+    }
+
+    #[test]
+    fn spaces_around_entities_are_kept() {
+        let files = parse_metalink(
+            br#"<metalink><file name="x"><url>
+                http://example.com/Rock &amp; Roll<!-- c --> Live.mp3
+            </url></file></metalink>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            files[0].urls,
+            vec!["http://example.com/Rock & Roll Live.mp3"]
+        );
+    }
+
+    #[test]
+    fn rejects_names_that_are_the_same_path() {
+        for (a, b) in [("x", "./x"), ("d/x", "d//x"), ("d/x", "d/./x")] {
+            let xml = format!(
+                r#"<metalink><file name="{a}"><url>http://example.com/1</url></file><file name="{b}"><url>http://example.com/2</url></file></metalink>"#
+            );
+            let err = parse_metalink(xml.as_bytes()).expect_err("both would share one .part file");
+            assert!(err.to_string().contains("duplicate"), "{a} {b}: {err}");
+        }
+    }
+
+    #[test]
+    fn metalink_3_is_an_error_not_an_empty_document() {
+        let err = parse_metalink(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<metalink version="3.0" xmlns="http://www.metalinker.org/">
+  <files>
+    <file name="example.ext">
+      <resources><url type="http" preference="100">http://example.com/example.ext</url></resources>
+    </file>
+  </files>
+</metalink>"#,
+        )
+        .expect_err("a version 3 document must not look like one without files");
+        assert!(err.to_string().contains("Metalink 3"), "{err}");
     }
 }

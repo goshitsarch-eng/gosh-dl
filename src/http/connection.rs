@@ -51,11 +51,10 @@ pub struct ConnectionStats {
 impl ConnectionPool {
     /// Create a new connection pool
     pub fn new(config: &HttpConfig) -> Result<Self> {
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .connect_timeout(Duration::from_secs(config.connect_timeout))
             .read_timeout(Duration::from_secs(config.read_timeout))
-            .redirect(reqwest::redirect::Policy::limited(config.max_redirects))
-            .danger_accept_invalid_certs(config.accept_invalid_certs)
+            .redirect(redirect_policy(config.max_redirects))
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(Duration::from_secs(90))
             // This is a download engine: preserve the exact bytes on the wire.
@@ -64,14 +63,8 @@ impl ConnectionPool {
             .gzip(false)
             .brotli(false);
 
-        // Add proxy if configured
-        if let Some(ref proxy_url) = config.proxy_url {
-            let proxy = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| EngineError::Internal(format!("Invalid proxy URL: {}", e)))?;
-            builder = builder.proxy(proxy);
-        }
-
-        let client = builder
+        let client = config
+            .apply_to(builder)?
             .build()
             .map_err(|e| EngineError::Internal(format!("Failed to create HTTP client: {}", e)))?;
 
@@ -256,6 +249,48 @@ impl RetryPolicy {
 
         error.is_retryable()
     }
+
+    /// The delay before retrying after a response that carried a
+    /// `Retry-After` of `requested`: at least the normal back-off, at least
+    /// what the server asked for, but never more than `max_delay_ms`.
+    pub(crate) fn delay_honouring(&self, attempt: u32, requested: Option<Duration>) -> Duration {
+        let backoff = self.delay_for_attempt(attempt);
+        match requested {
+            Some(requested) => backoff.max(requested.min(Duration::from_millis(self.max_delay_ms))),
+            None => backoff,
+        }
+    }
+}
+
+/// Follow up to `max_redirects` redirects, none of them out of the recursive
+/// scope the request belongs to (if any).
+fn redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
+    let limited = reqwest::redirect::Policy::limited(max_redirects);
+    #[cfg(feature = "recursive-http")]
+    let limited = reqwest::redirect::Policy::custom(move |attempt| {
+        match super::crawl::check_active_scope(attempt.url()) {
+            Ok(()) => limited.redirect(attempt),
+            Err(escaped) => attempt.error(escaped),
+        }
+    });
+    limited
+}
+
+/// How long a `429`/`503` response asks the client to wait (`Retry-After`,
+/// either delta-seconds or an HTTP date).
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+        .to_std()
+        .ok()
 }
 
 /// Execute a request with retry logic.
@@ -374,6 +409,37 @@ impl SpeedCalculator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_accepts_seconds_and_dates() {
+        let parse = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            retry_after(&headers)
+        };
+        assert_eq!(parse("120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse(" 0 "), Some(Duration::ZERO));
+        let soon = chrono::Utc::now() + chrono::Duration::seconds(90);
+        let delay = parse(&soon.format("%a, %d %b %Y %H:%M:%S GMT").to_string()).unwrap();
+        assert!((85..=90).contains(&delay.as_secs()), "{delay:?}");
+        // A date in the past asks for nothing.
+        assert_eq!(parse("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(parse("-5"), None);
+        assert_eq!(parse("soon"), None);
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn a_requested_delay_is_a_minimum_within_the_configured_maximum() {
+        let policy = RetryPolicy::new(3, 100, 10_000);
+        let second = Duration::from_secs(1);
+        assert_eq!(policy.delay_honouring(0, Some(5 * second)), 5 * second);
+        assert_eq!(policy.delay_honouring(0, Some(3600 * second)), 10 * second);
+        // Shorter than the normal back-off (100 ms, +-25 %).
+        let delay = policy.delay_honouring(0, Some(Duration::ZERO));
+        assert!(delay >= Duration::from_millis(75), "{delay:?}");
+        assert!(policy.delay_honouring(0, None) < second);
+    }
 
     #[test]
     fn test_retry_delay() {

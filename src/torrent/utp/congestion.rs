@@ -28,13 +28,34 @@ const BASE_DELAY_HISTORY_DURATION: Duration = Duration::from_secs(120);
 /// Number of base delay samples to keep
 const BASE_DELAY_HISTORY_SIZE: usize = 13;
 
+/// `timestamp_diff_us` of a peer that has not measured a delay yet (BEP 29).
+/// Some implementations, including older versions of this one, send 0.
+pub(super) const NO_DELAY_SAMPLE: u32 = 0x7fff_ffff;
+
+/// RTT assumed until the first sample (microseconds)
+const INITIAL_RTT_US: u32 = 1_000_000;
+
+/// Retransmission timeout until the first RTT sample (microseconds)
+const INITIAL_RTO_US: u32 = 3_000_000;
+
+/// Upper limit for the backed-off timeout and for RTT samples (microseconds)
+const MAX_RTO_US: u32 = 60_000_000;
+
 /// LEDBAT gain parameter (1/TARGET_DELAY per BEP 29)
 const GAIN: f64 = 1.0;
+
+/// Whether delay `a` is below `b`. Delays include the offset between the two
+/// hosts' clocks and are modulo 2^32, so they have to be compared like
+/// sequence numbers.
+fn delay_less(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
 
 /// Window used to track delay samples
 #[derive(Debug, Clone)]
 struct DelayHistory {
-    /// Circular buffer of (timestamp, delay) samples
+    /// Circular buffer of (start, minimum delay) for consecutive slices of
+    /// `window_duration`
     samples: VecDeque<(Instant, u32)>,
     /// Maximum size
     max_size: usize,
@@ -53,12 +74,23 @@ impl DelayHistory {
 
     fn add_sample(&mut self, now: Instant, delay_us: u32) {
         // Remove old samples
-        let cutoff = now - self.window_duration;
         while let Some(&(ts, _)) = self.samples.front() {
-            if ts < cutoff {
+            if now.duration_since(ts) > self.window_duration {
                 self.samples.pop_front();
             } else {
                 break;
+            }
+        }
+
+        // One entry per slice of the window, not per sample: a full window of
+        // packets produces hundreds of samples per round trip.
+        let slice = self.window_duration / self.max_size as u32;
+        if let Some((start, min)) = self.samples.back_mut() {
+            if now.duration_since(*start) < slice {
+                if delay_less(delay_us, *min) {
+                    *min = delay_us;
+                }
+                return;
             }
         }
 
@@ -70,7 +102,10 @@ impl DelayHistory {
     }
 
     fn min(&self) -> Option<u32> {
-        self.samples.iter().map(|(_, d)| *d).min()
+        self.samples
+            .iter()
+            .map(|(_, d)| *d)
+            .reduce(|min, d| if delay_less(d, min) { d } else { min })
     }
 }
 
@@ -132,9 +167,9 @@ impl LedbatController {
             ),
             current_delay_filter: VecDeque::with_capacity(8),
             bytes_in_flight: 0,
-            rtt_us: 1_000_000, // Initial 1 second
+            rtt_us: INITIAL_RTT_US,
             rtt_var_us: 0,
-            rto_us: 3_000_000, // Initial 3 seconds
+            rto_us: INITIAL_RTO_US,
             in_slow_start: true,
             last_ack_time: None,
             max_cwnd: MAX_CWND,
@@ -203,6 +238,16 @@ impl LedbatController {
         // Update RTT estimate
         if let Some(sample_rtt) = rtt_us {
             self.update_rtt(sample_rtt);
+        } else if self.rtt_us != INITIAL_RTT_US {
+            // A retransmitted packet got through: the next timeout is not a
+            // consecutive one.
+            self.reset_backoff();
+        }
+
+        if delay_us == 0 || delay_us == NO_DELAY_SAMPLE {
+            // Says nothing about the path, least of all a base delay of 0
+            self.adjust_window(bytes_acked, 0);
+            return;
         }
 
         // Update delay estimates
@@ -222,7 +267,8 @@ impl LedbatController {
         let current_delay = delay_us;
 
         // Calculate queuing delay (how much delay is due to queuing vs propagation)
-        let queuing_delay = current_delay.saturating_sub(base_delay);
+        // The base is never above the current sample, which it includes.
+        let queuing_delay = current_delay.wrapping_sub(base_delay);
 
         // LEDBAT window adjustment
         self.adjust_window(bytes_acked, queuing_delay);
@@ -257,7 +303,7 @@ impl LedbatController {
             if cwnd_delta >= 0 {
                 self.cwnd = self.cwnd.saturating_add(cwnd_delta as u32);
             } else {
-                self.cwnd = self.cwnd.saturating_sub((-cwnd_delta) as u32);
+                self.cwnd = self.cwnd.saturating_sub(cwnd_delta.unsigned_abs());
             }
         }
 
@@ -267,7 +313,8 @@ impl LedbatController {
 
     /// Update RTT estimate using Jacobson/Karels algorithm
     fn update_rtt(&mut self, sample_rtt_us: u32) {
-        if self.rtt_us == 1_000_000 {
+        let sample_rtt_us = sample_rtt_us.min(MAX_RTO_US);
+        if self.rtt_us == INITIAL_RTT_US {
             // First sample
             self.rtt_us = sample_rtt_us;
             self.rtt_var_us = sample_rtt_us / 2;
@@ -281,8 +328,17 @@ impl LedbatController {
             self.rtt_us = self.rtt_us * 7 / 8 + sample_rtt_us / 8;
         }
 
-        // RTO = SRTT + 4 * RTTVAR (minimum 500ms)
-        self.rto_us = (self.rtt_us + 4 * self.rtt_var_us).max(500_000);
+        self.reset_backoff();
+    }
+
+    /// Set the RTO from the RTT estimate, undoing any exponential backoff
+    pub(super) fn reset_backoff(&mut self) {
+        self.rto_us = if self.rtt_us == INITIAL_RTT_US {
+            INITIAL_RTO_US
+        } else {
+            // RTO = SRTT + 4 * RTTVAR (minimum 500ms)
+            (self.rtt_us + 4 * self.rtt_var_us).max(500_000)
+        };
     }
 
     /// Handle packet loss (timeout or triple duplicate ACK)
@@ -297,7 +353,7 @@ impl LedbatController {
     pub fn on_timeout(&mut self) {
         self.on_loss();
         // Double RTO on timeout (exponential backoff)
-        self.rto_us = (self.rto_us * 2).min(60_000_000); // Max 60 seconds
+        self.rto_us = (self.rto_us * 2).min(MAX_RTO_US);
     }
 
     /// Reset for new connection
@@ -378,5 +434,106 @@ mod tests {
         ctrl.update_rtt(120_000); // Second sample 120ms
                                   // Should be somewhere between 100 and 120ms
         assert!(ctrl.rtt_us > 100_000 && ctrl.rtt_us < 120_000);
+    }
+
+    /// BEP 29 doubles the timeout for consecutive timeouts. Retransmitted
+    /// packets give no RTT sample, so waiting for one let separate losses add
+    /// up to waits of many seconds.
+    #[test]
+    fn test_acked_retransmission_ends_rto_backoff() {
+        let mut ctrl = LedbatController::new();
+        ctrl.on_timeout();
+        let backed_off = ctrl.rto();
+        ctrl.on_ack(1400, 10_000, None);
+        assert_eq!(
+            ctrl.rto(),
+            backed_off,
+            "without an RTT estimate the longer timeout is the best guess"
+        );
+
+        ctrl.on_ack(1400, 10_000, Some(50_000));
+        let rto = ctrl.rto();
+        ctrl.on_timeout();
+        ctrl.on_timeout();
+        assert_eq!(ctrl.rto(), rto * 4);
+        ctrl.on_ack(1400, 10_000, None);
+        assert_eq!(ctrl.rto(), rto);
+    }
+
+    /// A sample can span a system suspend.
+    #[test]
+    fn test_huge_rtt_sample_does_not_overflow() {
+        let mut ctrl = LedbatController::new();
+        ctrl.on_ack(1400, 10_000, Some(u32::MAX));
+        ctrl.on_ack(1400, 10_000, Some(u32::MAX));
+        assert!(ctrl.rto() >= Duration::from_secs(60));
+    }
+
+    /// Take the controller out of slow start with a window worth shrinking.
+    fn avoidance_controller() -> LedbatController {
+        let mut ctrl = LedbatController::new();
+        ctrl.in_slow_start = false;
+        ctrl.cwnd = 100_000;
+        ctrl
+    }
+
+    /// The base delay is a two-minute minimum. Keeping only the last 13
+    /// samples made a standing queue its own baseline after 13 ACKs, so the
+    /// controller never yielded.
+    #[test]
+    fn test_standing_queue_keeps_shrinking_window() {
+        let mut ctrl = avoidance_controller();
+        ctrl.on_ack(1400, 10_000, None);
+        for _ in 0..50 {
+            ctrl.on_ack(1400, 500_000, None);
+        }
+        let before = ctrl.cwnd();
+        ctrl.on_ack(1400, 500_000, None);
+        assert!(
+            ctrl.cwnd() < before,
+            "490ms of queuing must shrink the window ({} -> {})",
+            before,
+            ctrl.cwnd()
+        );
+    }
+
+    /// 0 and 0x7fffffff mean "no measurement yet", not a base delay of 0.
+    #[test]
+    fn test_missing_delay_sample_is_not_a_base_delay() {
+        for missing in [0x7fff_ffff, 0] {
+            let mut ctrl = LedbatController::new();
+            ctrl.on_ack(20, missing, Some(50_000));
+            // Clocks 3000s apart, no queuing at all.
+            ctrl.on_ack(1400, 3_000_000_000, Some(50_000));
+            assert!(ctrl.in_slow_start, "sample {:#x} became the base", missing);
+        }
+    }
+
+    /// The timestamp difference is modulo 2^32: with clock skew close to the
+    /// path delay, samples straddle zero.
+    #[test]
+    fn test_delay_samples_wrap_around_zero() {
+        let mut ctrl = avoidance_controller();
+        let below_zero = 0u32.wrapping_sub(500);
+        ctrl.on_ack(1400, 500, None);
+        ctrl.on_ack(1400, below_zero, None);
+        ctrl.on_ack(1400, 500, None);
+        assert!(
+            ctrl.cwnd() >= 100_000,
+            "1ms of jitter collapsed the window to {}",
+            ctrl.cwnd()
+        );
+    }
+
+    /// The delay comes straight from the peer's packet; an absurd one must
+    /// not overflow the window arithmetic.
+    #[test]
+    fn test_huge_delay_does_not_overflow() {
+        let mut ctrl = avoidance_controller();
+        ctrl.set_params(MAX_CWND, 1_000);
+        ctrl.on_ack(1400, 1, None);
+        ctrl.cwnd = MIN_CWND;
+        ctrl.on_ack(1400, 2_000_000_000, None);
+        assert_eq!(ctrl.cwnd(), MIN_CWND);
     }
 }

@@ -23,12 +23,13 @@ A standalone CLI is available in the companion `gosh-dl-cli` project for users w
 | Feature | Details |
 |---------|---------|
 | Multi-connection HTTP/HTTPS | Up to 16 parallel connections per download |
-| Output filenames | Explicit names, URL fallback, and Content-Disposition when no filename is already selected; see HTTP output paths below |
+| Output filenames | Explicit names, URL-derived names, and Content-Disposition (optionally preferred over the URL); see HTTP output paths below |
 | Custom headers | User-Agent, Referer, cookies, arbitrary headers |
 | Checksum verification | MD5, SHA-256 |
 | Concurrent download management | Priority queue (Critical/High/Normal/Low) |
 | Pause / resume / cancel | Full lifecycle control, per download or in batch (`pause_all` / `resume_all` / `cancel_all`); `resume(id)` also retries a failed download from its saved progress |
-| Rate limiting | Global + per-download byte-rate limits covering segmented HTTP, single-stream HTTP, torrent peers, and webseeds |
+| Rate limiting | Global + per-download byte-rate limits covering segmented HTTP, single-stream HTTP, torrent peers, and webseeds; both adjustable while transfers run |
+| Proxy | `HttpConfig::proxy_url` (HTTP, HTTPS, SOCKS4/5) for HTTP downloads, HTTP(S) trackers, and web seeds |
 | Streaming read API | `open_reader(id, offset)` yields an `AsyncRead` over an in-progress download; torrent piece selection follows the read head |
 | Mirror segment striping | Segments download from multiple mirrors in parallel, with per-URL health tracking and size cross-checks |
 | Verify / repair | `verify(id)` re-checks checksums (HTTP) or re-hashes pieces (torrent); `repair(id)` re-downloads what's bad |
@@ -44,7 +45,7 @@ A standalone CLI is available in the companion `gosh-dl-cli` project for users w
 | Feature | BEP | Details |
 |---------|-----|---------|
 | .torrent parsing | 3 | Single-file and multi-file |
-| Magnet URI | 9 | Metadata fetching from peers |
+| Magnet URI | 9 | Metadata fetching from peers; the link's trackers and web seeds are kept |
 | Multi-peer downloading | 3 | Piece selection, block pipelining |
 | Piece hash verification | 3 | SHA-1 per piece |
 | HTTP & UDP trackers | 3, 15 | Announce, scrape |
@@ -81,10 +82,11 @@ A standalone CLI is available in the companion `gosh-dl-cli` project for users w
 | DHT IPv6 | Depends on upstream `mainline` crate |
 | MSE responder (inbound encryption) | Outgoing MSE works (incl. PadB handling); inbound connections are plaintext-only for now |
 
-Proxy support is wired through reqwest for HTTP downloads and trackers but
-lacks dedicated interoperability tests; BitTorrent web seeds use their own
-HTTP client and do not honour `HttpConfig::proxy_url` yet. The `io-uring`
-Cargo feature is a reserved no-op.
+`HttpConfig::proxy_url` and `accept_invalid_certs` apply to HTTP downloads,
+HTTP(S) trackers, and web seeds. They do **not** apply to UDP and WebSocket
+trackers, DHT, LPD, or peer connections, which always go out directly: a proxy
+alone does not hide a torrent client's address. The `io-uring` Cargo feature
+is a reserved no-op.
 
 Release validation uses local protocol fixtures and a Linux/macOS/Windows
 feature matrix. It does not establish interoperability with every public
@@ -97,7 +99,7 @@ Requires Rust 1.89 or newer. Add the published crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-gosh-dl = "0.7.0"
+gosh-dl = "0.8.0"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -106,7 +108,7 @@ Optional features: `recursive-http` (directory mirroring) and `metalink`
 
 ```toml
 [dependencies]
-gosh-dl = { version = "0.7.0", features = ["recursive-http"] }
+gosh-dl = { version = "0.8.0", features = ["recursive-http"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -178,6 +180,10 @@ engine.cancel_all(delete_files).await;
 
 // Priority
 engine.set_priority(id, DownloadPriority::High)?;
+let position = engine.queue_position(id); // Some(1) = next to start
+
+// This download's own limits in bytes/s, applied to the running transfer
+engine.set_speed_limits(id, Some(500_000), None).await?;
 
 // Status
 let status = engine.status(id);
@@ -192,9 +198,11 @@ let stats = engine.global_stats();
 
 Set `DownloadOptions::filename` for a deterministic output name. The engine
 otherwise selects the final URL path segment when present (percent-decoded,
-so `file%20name.zip` is saved as `file name.zip`); a server's
-Content-Disposition filename is used only if no filename has already been
-selected. A URL-derived name therefore takes precedence over the header.
+so `file%20name.zip` is saved as `file name.zip`), and uses the server's
+Content-Disposition filename only if the URL has none. For links like
+`/download.php?id=7`, set `DownloadOptions::prefer_server_filename` to swap
+the last two; `metadata.filename` is then `None` until the server has
+answered. Of a server-supplied name only the last path component is used.
 
 Relative names such as `subdir/file.zip` are supported. Empty names, parent
 traversal, and absolute paths are rejected before enqueueing, including when
@@ -219,7 +227,12 @@ reports the name used); `FileConflictPolicy::Fail` keeps the existing file,
 leaves the finished data in the `.part` file and fails the download with a
 storage error of kind `AlreadyExists`, so the application can resolve the
 conflict and call `resume(id)`. The policy is not persisted; set it after
-creating the engine.
+creating the engine. A checksum is verified before the rename, so a corrupt
+transfer never replaces an existing file.
+
+Unfinished downloads with the same output name do not interfere: the first
+writes to `name.ext.part`, the next to `name (1).ext.part`, and so on. Which
+of them ends up as `name.ext` is up to the conflict policy.
 
 `pause(id)` and `cancel(id, ..)` return only after the HTTP worker has stopped
 (bounded wait), so a resume that follows cannot race the previous worker's
@@ -237,7 +250,10 @@ pre-signed URL that is only valid for GET, a `405`), it probes with
 `GET` + `Range: bytes=0-0` instead, so such URLs still get multi-connection
 downloads and resume. If both probes fail, the engine downloads with a single
 GET. Transient failures (timeouts, dropped connections, `408`/`429`/`5xx`)
-are retried with back-off on both the single- and multi-connection paths.
+are retried with back-off on both the single- and multi-connection paths; a
+`Retry-After` header lengthens the wait, up to `max_retry_delay_ms`. If the
+server cannot be probed because it is temporarily unavailable, a resumed
+download fails with its partial file intact instead of starting over.
 
 Pausing a torrent stops its worker, its peer connections, and releases its
 concurrency slot. Resume reconstructs a worker from available metainfo and
@@ -246,11 +262,17 @@ queued torrent remains paused until explicitly resumed. File selection,
 sequential mode, and limits are retained.
 
 A torrent whose data is complete reports `DownloadState::Seeding`; the
-`Completed` state and event follow only when seeding stops (seed ratio
-reached or the download is stopped), matching aria2. Treat the transition to
-`Seeding` as "download finished" when you do not care about seeding. A
-magnet's `metadata.filename` is `None` until its metadata arrives; the `dn`
-parameter is kept as the display `name` only.
+`Completed` state and event follow only when the seed ratio is reached.
+Treat the transition to `Seeding` as "download finished" when you do not care
+about seeding. Seeding torrents do not count towards
+`max_concurrent_downloads`, and one that is still seeding at `shutdown()`
+stays resumable. A magnet's `metadata.filename` is `None` until its metadata
+arrives; the `dn` parameter is kept as the display `name` only.
+
+Adding a torrent or magnet whose info hash is already in the list, unfinished
+and with the same `save_dir`, returns `EngineError::AlreadyExists` with the
+existing download's ID. So does resuming an entry while another one for the same
+torrent and directory is running.
 
 Torrent names and file paths are validated when the metainfo is parsed:
 `..`, absolute paths, empty names, piece lengths above 256 MiB, and file
@@ -290,8 +312,10 @@ An unknown size requires another integrity check, such as a checksum.
 Pause active transfers before verification. Queued, connecting, and downloading
 states are rejected. HTTP verification uses the configured checksum, or only
 regular-file presence and size when no checksum is supplied; a size check does
-not detect same-size corruption. Torrent verification re-hashes pieces, using
-persisted metainfo when no live handle exists.
+not detect same-size corruption. An HTTP download that has not completed is
+reported as invalid without looking at a file that happens to have its name.
+Torrent verification re-hashes pieces, using persisted metainfo when no live
+handle exists.
 
 ```rust
 let report = engine.verify(id).await?;   // checksum (HTTP) or piece re-hash (torrent)
@@ -320,6 +344,7 @@ skipped, and files with no supported URL are skipped with a warning. SHA-256
 is preferred over MD5. Unclosed or multiple document roots are rejected.
 Torrent `metaurl`, piece hashes, and other checksum algorithms are ignored;
 declared size is parsed but is not an independent integrity constraint.
+Metalink 3 (`.metalink`) documents are rejected with an error.
 
 ### Recursive HTTP
 
@@ -374,6 +399,7 @@ let options = DownloadOptions {
     checksum: ExpectedChecksum::parse("sha256:abcd1234..."),
     mirrors: vec!["https://mirror1.example.com/file.zip".to_string()],
     max_connections: Some(8),
+    // Changeable later with `engine.set_speed_limits(..)`
     max_download_speed: Some(5 * 1024 * 1024), // 5 MB/s
     max_upload_speed: Some(1024 * 1024), // 1 MB/s (torrents)
     // Torrent-specific
@@ -400,10 +426,17 @@ let recursive = RecursiveOptions {
 
 Current scope:
 
-- crawls HTML directory/index pages and follows `<a href>` links
+- crawls HTML directory/index pages and follows `<a href>` links, resolved
+  against `<base href>` if the page has one
 - same-origin (scheme, host, and port) only by default, so headers and cookies
-  given for the root are never replayed elsewhere
-- constrained to the root path prefix by default
+  given for the root are never replayed elsewhere; a redirect that leaves the
+  scope is refused, not followed. With `same_host_only: false` they are sent to
+  every linked host
+- constrained to the root path prefix by default; a root that redirects to its
+  slash-terminated form (`/pub` to `/pub/`) is treated as that directory
+- patterns are matched against the remote path below the root; an exclude
+  pattern ending in `*` that covers a whole directory (`private/*`) also keeps
+  that directory from being requested
 - directory pages are followed while `depth < max_depth`; `max_depth: 1`
   downloads only the files linked from the root page
 - local paths are percent-decoded; `preserve_paths: false` flattens every
@@ -519,7 +552,8 @@ apply to the live engine immediately (with or without the `http` feature).
 Downloads started afterwards also pick up `download_dir`,
 `max_connections_per_download`, `min_segment_size`, and the torrent settings.
 HTTP client settings (`user_agent`, timeouts, proxy, retries) and
-`database_path` are fixed when the engine is created. After `shutdown()`,
+`database_path` are fixed when the engine is created, except that torrents
+started afterwards use the new proxy and TLS settings. After `shutdown()`,
 `add_*` and `resume` return `EngineError::Shutdown`.
 
 ### Persistence & Custom Storage
@@ -577,11 +611,16 @@ cargo doc --locked --all-features --open
 
 ## Releasing
 
-The release workflow runs when `Cargo.toml` or `CHANGELOG.md` changes on
-`main`, or when manually dispatched on `main`. It runs the complete CI suite,
-extracts the version's changelog entry, and verifies the source package before
+The repository currently contains no GitHub Actions workflows, so nothing
+below runs by itself: until `release.yml` is restored, run the checks under
+[Building](#building), then tag and `cargo publish` by hand. The rest of this
+section describes the setup that workflow used.
+
+The release workflow ran when `Cargo.toml` or `CHANGELOG.md` changed on
+`main`, or when manually dispatched on `main`. It ran the complete CI suite,
+extracted the version's changelog entry, and verified the source package before
 publishing to crates.io through Trusted Publishing. Only after registry
-publication succeeds does it create the GitHub tag/release and attach the
+publication succeeded did it create the GitHub tag/release and attach the
 `.crate` source package.
 
 A crate owner must configure this once under the `gosh-dl` crate's **Settings →

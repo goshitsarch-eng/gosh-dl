@@ -88,8 +88,33 @@ pub struct HttpConfig {
     pub accept_invalid_certs: bool,
 
     /// Proxy URL (e.g., "http://proxy:8080" or "socks5://proxy:1080")
-    /// Supports HTTP, HTTPS, and SOCKS5 proxies
+    ///
+    /// Supports HTTP, HTTPS, and SOCKS4/SOCKS5 proxies (`socks5h` resolves
+    /// host names on the proxy). Used for HTTP downloads, HTTP(S) trackers,
+    /// and web seeds. UDP and WebSocket trackers, DHT, LPD, and peer
+    /// connections do **not** go through it.
     pub proxy_url: Option<String>,
+}
+
+#[cfg(any(feature = "http", feature = "torrent"))]
+impl HttpConfig {
+    /// Apply the settings every HTTP client of the engine must share (TLS
+    /// verification and proxy), whatever it is used for.
+    pub(crate) fn apply_to(
+        &self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder> {
+        let builder = builder.danger_accept_invalid_certs(self.accept_invalid_certs);
+        match self.proxy_url.as_deref() {
+            Some(proxy_url) => {
+                let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
+                    EngineError::invalid_input("proxy_url", format!("Invalid proxy URL: {}", e))
+                })?;
+                Ok(builder.proxy(proxy))
+            }
+            None => Ok(builder),
+        }
+    }
 }
 
 /// File allocation mode for torrent downloads
