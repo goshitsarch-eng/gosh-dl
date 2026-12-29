@@ -153,7 +153,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## API Overview
 
-All public types are available at the crate root via re-exports. For explicit imports, use `gosh_dl::protocol`:
+The main types are re-exported at the crate root. The ones that describe downloads
+and events are also in `gosh_dl::protocol`:
 
 ```rust
 use gosh_dl::protocol::{DownloadEvent, DownloadStatus, ProtocolError};
@@ -387,7 +388,8 @@ if let Some(parent) = tracked.first() {
 ### Download Options
 
 ```rust
-use gosh_dl::{DownloadOptions, DownloadPriority, ExpectedChecksum};
+use gosh_dl::http::ExpectedChecksum;
+use gosh_dl::{DownloadOptions, DownloadPriority};
 
 let options = DownloadOptions {
     priority: DownloadPriority::High,
@@ -602,6 +604,16 @@ let work_hours = ScheduleRule::weekdays(
 
 let config = EngineConfig::default()
     .add_schedule_rule(work_hours);
+```
+
+## Documentation site
+
+[`docs/`](docs) holds the user guide as a
+[Docs7](https://context7.com/docs/docs7) site: `docs.json` and one MDX file per
+page. Preview it with Node.js 20.19 or newer:
+
+```bash
+npx @upstash/docs7 dev ./docs
 ```
 
 ## Building

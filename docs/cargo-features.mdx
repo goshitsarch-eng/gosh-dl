@@ -1,0 +1,30 @@
+---
+title: Cargo features
+description: What each feature adds, and how to leave parts out
+---
+
+| Feature | Default | What it adds |
+| --- | --- | --- |
+| `http` | yes | HTTP and HTTPS downloads |
+| `torrent` | yes | BitTorrent, including trackers, DHT, and web seeds |
+| `storage` | yes | The built-in SQLite storage behind `database_path` |
+| `recursive-http` | no | [Directory mirroring](/recursive-http) |
+| `metalink` | no | [Metalink documents](/metalink) |
+| `full` | no | The three defaults, as one name |
+| `io-uring` | no | Reserved; does nothing yet |
+
+Enable an optional feature:
+
+```toml Cargo.toml
+[dependencies]
+gosh-dl = { version = "0.8", features = ["recursive-http", "metalink"] }
+```
+
+Build without BitTorrent:
+
+```toml Cargo.toml
+[dependencies]
+gosh-dl = { version = "0.8", default-features = false, features = ["http", "storage"] }
+```
+
+`FileStorage` and `MemoryStorage` do not need the `storage` feature.

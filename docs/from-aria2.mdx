@@ -1,0 +1,25 @@
+---
+title: Coming from aria2
+description: The gosh-dl call for each aria2 RPC method
+---
+
+aria2 is a separate process that you talk to over JSON-RPC. gosh-dl is a library
+in your process: arguments are Rust types, and errors are `Result` values.
+
+| aria2 | gosh-dl |
+| --- | --- |
+| `aria2.addUri` | `engine.add_http(url, options)` |
+| `aria2.addTorrent` | `engine.add_torrent(&bytes, options)` |
+| `aria2.addMetalink` | `engine.add_metalink_file(path, options)` |
+| `aria2.pause`, `aria2.pauseAll` | `engine.pause(id)`, `engine.pause_all()` |
+| `aria2.unpause`, `aria2.unpauseAll` | `engine.resume(id)`, `engine.resume_all()` |
+| `aria2.remove` | `engine.cancel(id, false)` |
+| `aria2.tellStatus` | `engine.status(id)` |
+| `aria2.tellActive`, `aria2.tellWaiting`, `aria2.tellStopped` | `engine.active()`, `engine.waiting()`, `engine.stopped()` |
+| `aria2.getGlobalStat` | `engine.global_stats()` |
+| `aria2.changeOption` with a speed limit | `engine.set_speed_limits(id, down, up)` |
+| `aria2.changePosition` | `engine.set_priority(id, priority)` |
+| WebSocket notifications | `engine.subscribe()` |
+
+Stay with aria2 if you need a standalone program that other languages control
+over RPC, or FTP and SFTP support, which gosh-dl does not have.

@@ -1,0 +1,52 @@
+---
+title: Events
+description: Follow progress and state changes
+---
+
+`engine.subscribe()` returns a Tokio broadcast receiver. Every subscriber gets
+every event of every download.
+
+```rust
+use gosh_dl::DownloadEvent;
+use tokio::sync::broadcast::error::RecvError;
+
+let mut events = engine.subscribe();
+loop {
+    match events.recv().await {
+        Ok(DownloadEvent::Progress { id, progress }) => println!(
+            "{id}: {:.1}% at {} KB/s",
+            progress.percentage(),
+            progress.download_speed / 1024
+        ),
+        Ok(DownloadEvent::StateChanged { id, old_state, new_state }) => {
+            println!("{id}: {old_state:?} -> {new_state:?}")
+        }
+        Ok(DownloadEvent::Completed { id }) => println!("{id} done"),
+        Ok(DownloadEvent::Failed { id, error, retryable }) => {
+            eprintln!("{id} failed: {error} (retry may help: {retryable})")
+        }
+        Ok(_) => {}
+        Err(RecvError::Lagged(skipped)) => eprintln!("missed {skipped} events"),
+        Err(RecvError::Closed) => break,
+    }
+}
+```
+
+| Event | Sent when |
+| --- | --- |
+| `Added` | A download was created |
+| `Started` | It got a slot and begins |
+| `Progress` | Bytes arrived; sent repeatedly |
+| `StateChanged` | The state changed, with the old and new one |
+| `Completed` | It finished |
+| `Failed` | It failed, with the error and whether a retry can help |
+| `Paused`, `Resumed`, `Removed` | The matching call took effect |
+
+<Tip>
+  The channel buffers 1024 events. A receiver that falls behind skips the oldest
+  ones and gets `Lagged`; the downloads are not affected. Call
+  `engine.status(id)` for the current state when you may have missed something.
+</Tip>
+
+Mirror jobs have their own channel, `engine.subscribe_recursive_jobs()`. See
+[Recursive HTTP](/recursive-http).

@@ -1,0 +1,53 @@
+---
+title: Persistence
+description: Keep downloads across restarts with SQLite, JSON files, or your own storage
+---
+
+Without storage, the list of downloads is lost when the engine is dropped.
+
+## SQLite
+
+```rust
+use gosh_dl::{DownloadEngine, EngineConfig};
+
+let config = EngineConfig {
+    database_path: Some("/data/gosh-dl.db".into()),
+    ..Default::default()
+};
+let engine = DownloadEngine::new(config).await?;
+```
+
+## JSON files
+
+`FileStorage` writes one small JSON file per download, similar to aria2's
+control files.
+
+```rust
+use gosh_dl::{DownloadEngine, EngineConfig, FileStorage};
+use std::sync::Arc;
+
+let storage = Arc::new(FileStorage::new("/data/gosh-dl-state").await?);
+let engine = DownloadEngine::with_storage(EngineConfig::default(), storage).await?;
+```
+
+## Your own storage
+
+Implement the `Storage` trait and pass it to `with_storage`. The `async_trait`
+attribute it needs is re-exported from `gosh_dl::storage`. `MemoryStorage` is a
+complete implementation without a disk, useful in tests.
+
+## After a restart
+
+| State before | State after |
+| --- | --- |
+| Queued | Starts by itself |
+| Connecting, downloading, seeding | Paused; call `resume` or `resume_all` |
+| Paused, completed, failed | Unchanged |
+
+HTTP downloads keep their segments. Torrents keep their metadata, so they can be
+verified and read without a connection.
+
+<Warning>
+  Use one engine per storage location. Two engines that resume the same download
+  write to the same file.
+</Warning>

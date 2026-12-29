@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- User guide in `docs/`, as a Docs7 site.
+
+### Fixed
+- The README example for download options imported `ExpectedChecksum` from the
+  crate root, where it is not exported.
+
 ## [0.8.0] - 2026-12-29
 
 An audit of what happens to files and states when downloads overlap, are

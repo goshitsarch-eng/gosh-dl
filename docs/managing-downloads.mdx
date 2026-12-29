@@ -1,0 +1,104 @@
+---
+title: Managing downloads
+description: Pause, resume, cancel, prioritize, and inspect downloads
+---
+
+Every `add_*` call returns a `DownloadId`. All other calls take that ID.
+
+## Control one download
+
+```rust
+// Returns once the worker has stopped, so a resume cannot race it.
+engine.pause(id).await?;
+
+// Continues a paused download, or retries a failed one.
+engine.resume(id).await?;
+
+// The second argument also deletes the downloaded data.
+engine.cancel(id, false).await?;
+```
+
+A failed HTTP download continues from the progress saved when it failed, if the
+server supports ranges and the file has not changed. A failed torrent checks its
+pieces again and goes back into the queue.
+
+<Note>
+  `cancel(id, true)` removes the `.part` file, and the final file only if this
+  download had completed. For a torrent it removes the files the torrent lists
+  and leaves everything else in the directory alone.
+</Note>
+
+## Control all of them
+
+```rust
+let result = engine.pause_all().await;
+println!("paused {}, skipped {}", result.succeeded.len(), result.skipped.len());
+
+engine.resume_all().await;
+engine.cancel_all(false).await;
+```
+
+`pause_all` also holds waiting downloads. `resume_all` leaves failed downloads
+alone; resume those by ID.
+
+## Priority and queue
+
+At most `max_concurrent_downloads` run at once. The rest wait, ordered by
+priority and then by arrival.
+
+```rust
+use gosh_dl::DownloadPriority;
+
+engine.set_priority(id, DownloadPriority::High)?;
+
+// Some(1) starts next; None is not waiting.
+let position = engine.queue_position(id);
+println!("{position:?}");
+```
+
+Seeding torrents do not take up a slot.
+
+## Add without starting
+
+```rust
+use gosh_dl::DownloadOptions;
+
+let options = DownloadOptions {
+    start_paused: true,
+    ..Default::default()
+};
+let id = engine.add_http("https://example.com/file.zip", options).await?;
+// Later:
+engine.resume(id).await?;
+```
+
+## Inspect
+
+```rust
+if let Some(status) = engine.status(id) {
+    println!(
+        "{}: {:?}, {:.1}%",
+        status.metadata.name,
+        status.state,
+        status.progress.percentage()
+    );
+}
+
+let running = engine.active();
+let waiting = engine.waiting();
+let ended = engine.stopped();
+let speed = engine.global_stats().download_speed;
+println!("{} {} {} {speed} B/s", running.len(), waiting.len(), ended.len());
+```
+
+## States
+
+| State | Meaning |
+| --- | --- |
+| `Queued` | Waiting for a free slot |
+| `Connecting` | Contacting the server, or fetching a magnet link's metadata |
+| `Downloading` | Transferring |
+| `Seeding` | A torrent has all its data and is uploading |
+| `Paused` | Stopped by you, or restored after a restart |
+| `Completed` | Finished; for a torrent, the seed ratio was reached |
+| `Error` | Failed; carries the message and whether a retry can help |

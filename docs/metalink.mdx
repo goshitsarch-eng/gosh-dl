@@ -1,0 +1,24 @@
+---
+title: Metalink
+description: Turn a .meta4 document into downloads with mirrors and checksums
+---
+
+This needs the `metalink` feature. A Metalink document lists files, where to get
+them, and how to verify them. Each file becomes one download.
+
+```rust
+use gosh_dl::DownloadOptions;
+
+let ids = engine
+    .add_metalink_file("release.meta4".as_ref(), DownloadOptions::default())
+    .await?;
+println!("{} downloads", ids.len());
+```
+
+- URLs are used in the order of their priority: the first is the source, the
+  others are mirrors.
+- SHA-256 is used if the document has it, otherwise MD5.
+- The document's names, mirrors, and checksums replace the ones in the options.
+  All other options apply to every file.
+- FTP and torrent sources are ignored. A file without an HTTP(S) URL is skipped.
+- Only version 4 (RFC 5854) is supported. Version 3 documents are an error.

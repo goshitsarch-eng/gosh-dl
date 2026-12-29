@@ -1,0 +1,62 @@
+---
+title: Introduction
+description: A download engine you embed in a Rust application, for HTTP/HTTPS and BitTorrent
+---
+
+gosh-dl is a library, not a program you start next to yours. Your application
+calls async functions, subscribes to events, and gets Rust types back. There is
+no external process, no JSON-RPC, and no platform-specific binary to ship.
+
+```rust
+use gosh_dl::{DownloadEngine, DownloadOptions, EngineConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let engine = DownloadEngine::new(EngineConfig::default()).await?;
+    let id = engine
+        .add_http("https://example.com/file.zip", DownloadOptions::default())
+        .await?;
+    println!("queued {id}");
+    engine.shutdown().await?;
+    Ok(())
+}
+```
+
+## What it does
+
+<Columns cols={2}>
+  <Card title="HTTP and HTTPS" icon="download" href="/http-downloads">
+    Up to 16 connections per file, resume with ETag validation, retries,
+    mirrors, checksums, and proxies.
+  </Card>
+  <Card title="BitTorrent" icon="share-2" href="/bittorrent">
+    Torrents and magnet links with DHT, peer exchange, encryption, web seeds,
+    and file selection.
+  </Card>
+  <Card title="Directory mirroring" icon="folder-tree" href="/recursive-http">
+    Crawl an HTTP directory listing and download everything below it.
+  </Card>
+  <Card title="Persistence" icon="database" href="/persistence">
+    SQLite, JSON files, or your own storage. Downloads survive a restart.
+  </Card>
+</Columns>
+
+## Where to go next
+
+- [Quickstart](/quickstart): a complete program that waits for a download.
+- [Managing downloads](/managing-downloads): pause, resume, cancel, prioritize.
+- [Configuration](/configuration): every engine setting.
+- [API reference on docs.rs](https://docs.rs/gosh-dl): all types and functions.
+
+If you want a program rather than a library, use
+[gosh](https://github.com/goshitsarch-eng/gosh-dl-cli), the command-line client
+built on this engine.
+
+## Known limits
+
+- A proxy covers HTTP downloads, HTTP(S) trackers, and web seeds. UDP and
+  WebSocket trackers, DHT, local discovery, and peer connections always go out
+  directly, so a proxy alone does not hide a torrent client's address.
+- DHT works over IPv4 only.
+- Encryption works for outgoing peer connections. Incoming ones are plain text.
+- uTP is opt-in and lightly tested.

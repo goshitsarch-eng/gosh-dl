@@ -1,0 +1,76 @@
+---
+title: Quickstart
+description: Add gosh-dl to a project and wait for a first download
+---
+
+<Steps>
+  <Step title="Add the crate">
+    gosh-dl needs Rust 1.89 or newer and a Tokio runtime.
+
+    ```toml Cargo.toml
+    [dependencies]
+    gosh-dl = "0.8"
+    tokio = { version = "1", features = ["full"] }
+    ```
+  </Step>
+  <Step title="Start the engine">
+    One engine runs all downloads of an application. Create it once and share
+    it: `DownloadEngine::new` returns an `Arc`.
+  </Step>
+  <Step title="Subscribe, then add">
+    Subscribe to events before you add a download. A small file can finish
+    before a later subscription exists.
+  </Step>
+</Steps>
+
+## Complete program
+
+```rust src/main.rs
+use gosh_dl::{DownloadEngine, DownloadEvent, DownloadOptions, EngineConfig};
+use tokio::sync::broadcast::error::RecvError;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = EngineConfig {
+        download_dir: "downloads".into(),
+        ..Default::default()
+    };
+    let engine = DownloadEngine::new(config).await?;
+    let mut events = engine.subscribe();
+
+    let id = engine
+        .add_http("https://example.com/file.zip", DownloadOptions::default())
+        .await?;
+
+    loop {
+        match events.recv().await {
+            Ok(DownloadEvent::Progress { id: event_id, progress }) if event_id == id => {
+                println!("{:.1}%", progress.percentage());
+            }
+            Ok(DownloadEvent::Completed { id: event_id }) if event_id == id => break,
+            Ok(DownloadEvent::Failed { id: event_id, error, .. }) if event_id == id => {
+                return Err(error.into());
+            }
+            Ok(_) => {}
+            // This receiver was too slow and skipped old events.
+            Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => break,
+        }
+    }
+
+    engine.shutdown().await?;
+    Ok(())
+}
+```
+
+<Warning>
+  Always call `engine.shutdown()` before the program ends. It stops the workers
+  and saves the progress that a later resume needs.
+</Warning>
+
+## Next steps
+
+- Keep downloads across restarts: [Persistence](/persistence).
+- Send headers, set a file name, or verify a checksum:
+  [HTTP downloads](/http-downloads).
+- Show progress in a user interface: [Events](/events).

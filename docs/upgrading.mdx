@@ -1,0 +1,41 @@
+---
+title: Upgrading
+description: What to check when moving to a new version
+---
+
+The [changelog](https://github.com/goshitsarch-eng/gosh-dl/blob/main/CHANGELOG.md)
+lists every change. This page covers only what can affect existing code.
+
+## From 0.7 to 0.8
+
+**Adding the same torrent twice is an error.** `add_torrent` and `add_magnet`
+return `EngineError::AlreadyExists` with the ID of the existing download, if that
+one is unfinished and uses the same `save_dir`.
+
+**Seeding torrents do not hold a slot.** They no longer count towards
+`max_concurrent_downloads`, so more torrents can be active at once.
+
+**Mirror jobs keep your headers to themselves.** With `same_host_only: false`,
+other hosts no longer receive your headers, cookies, referer, and URL
+credentials. Set `share_headers_across_hosts` if they need them. A root that
+redirects from `http://` to `https://` counts as another origin: use the
+`https://` URL.
+
+**Failures name their cause.** A failed multi-connection download reports the
+underlying error, such as `DiskFull` or `HttpStatus(403)`, instead of always
+`ConnectionReset` or `Other`.
+
+**Some structs have new fields.** `DownloadOptions::prefer_server_filename`,
+`RecursiveOptions::share_headers_across_hosts`, and `http` in the internal
+torrent and web seed configurations. Code that ends with `..Default::default()`
+compiles unchanged.
+
+**uTP changed on the wire.** Selective acknowledgements now follow the standard,
+which 0.7 and older do not. Do not mix versions if both ends of a uTP connection
+are yours.
+
+## Security fixes in 0.8
+
+If you use recursive jobs with custom headers, or a proxy with torrents, upgrade.
+0.7 sent headers to hosts outside a job's scope, and contacted HTTP trackers and
+web seeds without the proxy.

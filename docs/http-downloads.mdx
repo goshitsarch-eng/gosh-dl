@@ -1,0 +1,103 @@
+---
+title: HTTP downloads
+description: File names, headers, checksums, mirrors, retries, and proxies
+---
+
+## Options
+
+```rust
+use gosh_dl::http::ExpectedChecksum;
+use gosh_dl::{DownloadOptions, DownloadPriority};
+
+let options = DownloadOptions {
+    priority: DownloadPriority::High,
+    save_dir: Some("/downloads".into()),
+    filename: Some("release.zip".to_string()),
+    user_agent: Some("MyApp/1.0".to_string()),
+    referer: Some("https://example.com".to_string()),
+    headers: vec![("Authorization".to_string(), "Bearer token".to_string())],
+    cookies: Some(vec!["session=abc123".to_string()]),
+    checksum: ExpectedChecksum::parse(
+        "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    ),
+    mirrors: vec!["https://mirror.example.com/release.zip".to_string()],
+    max_connections: Some(8),
+    max_download_speed: Some(5 * 1024 * 1024),
+    ..Default::default()
+};
+let id = engine.add_http("https://example.com/release.zip", options).await?;
+```
+
+## File names
+
+The engine picks the first name that exists:
+
+1. `DownloadOptions::filename`
+2. The last segment of the URL path, percent-decoded
+3. The name in the server's `Content-Disposition` header
+
+For links such as `/download.php?id=7`, set `prefer_server_filename` to swap the
+last two. `metadata.filename` is then `None` until the server has answered.
+
+A name can contain directories, such as `2026/report.pdf`. Empty names, absolute
+paths, and `..` are rejected before the download is queued.
+
+## When the file already exists
+
+Data is written to `name.ext.part` and renamed at the end. By default the rename
+replaces an existing file. Change that for the whole engine:
+
+```rust
+use gosh_dl::FileConflictPolicy;
+
+engine.set_file_conflict_policy(FileConflictPolicy::Rename);
+```
+
+| Policy | Result |
+| --- | --- |
+| `Overwrite` | Replaces the existing file (default) |
+| `Rename` | Saves as `name (1).ext`; `metadata.filename` reports the name used |
+| `Fail` | Keeps the data in the `.part` file and fails; resolve it and call `resume` |
+
+The policy is not saved. Set it each time you create an engine.
+
+## Resume and retries
+
+Large files are split into segments that download in parallel. Progress is saved
+per segment. Before resuming, the engine compares the ETag or modification date;
+if the file on the server has changed, it starts from zero.
+
+Timeouts, dropped connections, and the statuses 408, 429, and 5xx are retried
+with increasing delays. A `Retry-After` header lengthens the delay, up to
+`max_retry_delay_ms`. `max_retries` counts the retries after the first attempt.
+
+Servers that refuse `HEAD`, such as pre-signed storage URLs, are probed with a
+one-byte `GET` instead. They still get multiple connections and resume.
+
+## Mirrors
+
+URLs in `mirrors` must serve the same file. Segments are spread across them, and
+a URL that fails is replaced by another.
+
+## Checksums
+
+`ExpectedChecksum::parse` accepts `md5:` and `sha256:` followed by the hash. The
+file is verified before the final rename, so a corrupt transfer never replaces a
+good file. After a mismatch the partial data is discarded.
+
+## Proxies
+
+```rust
+use gosh_dl::{EngineConfig, HttpConfig};
+
+let config = EngineConfig {
+    http: HttpConfig {
+        proxy_url: Some("socks5://127.0.0.1:1080".to_string()),
+        ..Default::default()
+    },
+    ..Default::default()
+};
+```
+
+HTTP, HTTPS, SOCKS4, and SOCKS5 proxies work. The proxy is also used for HTTP(S)
+trackers and web seeds, but not for any other BitTorrent traffic.

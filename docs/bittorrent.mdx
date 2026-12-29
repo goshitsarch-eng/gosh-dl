@@ -1,0 +1,78 @@
+---
+title: BitTorrent
+description: Torrent files, magnet links, file selection, and seeding
+---
+
+## Add a torrent or a magnet link
+
+```rust
+use gosh_dl::DownloadOptions;
+
+let data = tokio::fs::read("linux.torrent").await?;
+let torrent = engine.add_torrent(&data, DownloadOptions::default()).await?;
+
+let link = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+let magnet = engine.add_magnet(link, DownloadOptions::default()).await?;
+println!("{torrent} {magnet}");
+```
+
+A magnet link first fetches its metadata from peers. Until then
+`metadata.filename` is `None`, and the name in the link is only shown.
+
+Adding a torrent that is already in the list, unfinished and with the same
+directory, returns `EngineError::AlreadyExists` with the ID of the existing
+download:
+
+```rust
+use gosh_dl::{DownloadOptions, EngineError};
+
+let data = tokio::fs::read("linux.torrent").await?;
+match engine.add_torrent(&data, DownloadOptions::default()).await {
+    Ok(id) => println!("added {id}"),
+    Err(EngineError::AlreadyExists(existing)) => println!("already have {existing}"),
+    Err(e) => return Err(e.into()),
+}
+```
+
+## Options for torrents
+
+```rust
+use gosh_dl::DownloadOptions;
+
+let options = DownloadOptions {
+    // Indices into the torrent's file list
+    selected_files: Some(vec![0, 2]),
+    // In order, for playback while downloading
+    sequential: Some(true),
+    // Stop after uploading twice the size
+    seed_ratio: Some(2.0),
+    max_upload_speed: Some(1024 * 1024),
+    ..Default::default()
+};
+```
+
+## Seeding
+
+A torrent with all its data changes to `Seeding`. `Completed` follows only when
+the seed ratio is reached. If you do not care about seeding, treat the change to
+`Seeding` as the end of the download.
+
+A seeding torrent does not count towards `max_concurrent_downloads`. One that is
+still seeding at `shutdown()` can be resumed later.
+
+## Finding peers
+
+| Method | Setting |
+| --- | --- |
+| HTTP, UDP, and WebSocket trackers | From the torrent or magnet link |
+| DHT | `enable_dht` |
+| Peer exchange | `enable_pex` |
+| Local discovery | `enable_lpd` |
+| Web seeds | `torrent.webseed` |
+
+Private torrents turn DHT, peer exchange, and local discovery off.
+
+## Encryption
+
+Outgoing connections try encryption first and fall back to plain text if the
+peer refuses it. Incoming connections are plain text only.

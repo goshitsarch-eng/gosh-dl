@@ -1,0 +1,57 @@
+---
+title: Configuration
+description: Engine settings, their defaults, and which of them can change at runtime
+---
+
+```rust
+use gosh_dl::config::WebSeedConfig;
+use gosh_dl::{EngineConfig, HttpConfig, TorrentConfig};
+
+let config = EngineConfig {
+    download_dir: "/downloads".into(),
+    max_concurrent_downloads: 5,
+    max_connections_per_download: 16,
+    user_agent: "MyApp/1.0".to_string(),
+    database_path: Some("/data/gosh-dl.db".into()),
+    http: HttpConfig {
+        max_retries: 8,
+        read_timeout: 90,
+        ..Default::default()
+    },
+    torrent: TorrentConfig {
+        webseed: WebSeedConfig {
+            max_connections: 6,
+            ..Default::default()
+        },
+        ..Default::default()
+    },
+    ..Default::default()
+};
+```
+
+## Change it at runtime
+
+```rust
+use gosh_dl::EngineConfig;
+
+let config = EngineConfig {
+    max_concurrent_downloads: 2,
+    ..Default::default()
+};
+engine.set_config(config)?;
+```
+
+`set_config` replaces the whole configuration, so start from the one you used
+before.
+
+| Setting | Takes effect |
+| --- | --- |
+| `max_concurrent_downloads`, global limits, `schedule_rules` | At once |
+| `download_dir`, `max_connections_per_download`, `min_segment_size`, torrent settings | For downloads started afterwards |
+| Proxy and TLS settings | For torrents started afterwards; for HTTP with a new engine |
+| `user_agent`, timeouts, retries, `database_path` | With a new engine |
+
+After `shutdown()`, adding and resuming return `EngineError::Shutdown`.
+
+Every field is described in the
+[API reference](https://docs.rs/gosh-dl/latest/gosh_dl/config/index.html).

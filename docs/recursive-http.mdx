@@ -1,0 +1,94 @@
+---
+title: Recursive HTTP
+description: Mirror an HTTP directory listing
+---
+
+This needs the `recursive-http` feature. The engine crawls HTML directory pages,
+follows their links, and queues every file as an ordinary download.
+
+## Look first
+
+```rust
+use gosh_dl::{DownloadOptions, RecursiveOptions};
+
+let recursive = RecursiveOptions {
+    max_depth: 4,
+    include_patterns: vec!["*.iso".to_string()],
+    exclude_patterns: vec!["old/*".to_string()],
+    ..Default::default()
+};
+let manifest = engine
+    .discover_http_recursive(
+        "https://example.com/pub/",
+        &DownloadOptions::default(),
+        &recursive,
+    )
+    .await?;
+for entry in &manifest.entries {
+    println!("{}", entry.relative_path.display());
+}
+```
+
+## Then download
+
+```rust
+use gosh_dl::{DownloadOptions, RecursiveOptions};
+
+let job = engine
+    .add_http_recursive(
+        "https://example.com/pub/",
+        DownloadOptions::default(),
+        RecursiveOptions::default(),
+    )
+    .await?;
+
+let status = engine.recursive_job_status(&job);
+println!(
+    "{:?}: {} of {} files",
+    status.state, status.progress.completed_children, status.progress.total_children
+);
+```
+
+## Options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `max_depth` | 16 | How many directory levels to follow; 1 takes only the files linked from the root |
+| `same_host_only` | `true` | Stay on the root's scheme, host, and port |
+| `share_headers_across_hosts` | `false` | Send your headers and cookies to other hosts too |
+| `allowed_prefix` | root path | Only follow URLs below this path |
+| `include_patterns`, `exclude_patterns` | none | Globs matched against the path below the root |
+| `preserve_paths` | `true` | Recreate the directories; otherwise put all files in one |
+| `overwrite_existing` | `false` | Allow replacing local files |
+| `fail_fast` | `false` | Cancel the rest after the first failure |
+| `max_discovery_concurrency` | 4 | Directory pages fetched at once |
+
+<Warning>
+  With `same_host_only: false`, other hosts are visited without your headers,
+  cookies, referer, and URL credentials. Set `share_headers_across_hosts` only
+  if you trust every host the root links to.
+</Warning>
+
+## Jobs
+
+Each call creates a job that is saved with the downloads.
+
+```rust
+let mut events = engine.subscribe_recursive_jobs();
+for job in engine.list_recursive_jobs() {
+    println!("{} {}", job.id, job.root_url);
+    engine.cancel_recursive_job(job.id, false).await?;
+}
+if let Ok(event) = events.recv().await {
+    println!("{event:?}");
+}
+```
+
+`Completed`, `Failed`, and `Partial` are final. While any file can still change,
+the job reports `Running`, `Queued`, or `Paused`.
+
+## Limits
+
+- 1024 directory pages and 10,000 files per crawl.
+- No JavaScript: the page must contain the links as HTML.
+- An interrupted crawl starts again. Files that were already queued resume.

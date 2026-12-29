@@ -1,0 +1,48 @@
+---
+title: Bandwidth
+description: Limit speeds for the engine, for one download, or by time of day
+---
+
+All limits are in bytes per second. The engine's limits and a download's own
+limits apply together.
+
+## For the whole engine
+
+```rust
+use gosh_dl::EngineConfig;
+
+let config = EngineConfig {
+    global_download_limit: Some(10 * 1024 * 1024),
+    global_upload_limit: Some(1024 * 1024),
+    ..Default::default()
+};
+
+// On a running engine; affects current transfers at once
+engine.set_config(config)?;
+```
+
+## For one download
+
+Set `max_download_speed` and `max_upload_speed` in `DownloadOptions`, or change
+them later, even while it runs:
+
+```rust
+// 500 KB/s down, no limit up
+engine.set_speed_limits(id, Some(500_000), None).await?;
+```
+
+The new limits are saved with the download. `None` or zero removes a limit.
+
+## By time of day
+
+```rust
+use gosh_dl::{EngineConfig, ScheduleRule};
+
+// 1 MB/s on weekdays from 9:00 to 17:59
+let work_hours = ScheduleRule::weekdays(9, 17, Some(1024 * 1024), None);
+let config = EngineConfig::default().add_schedule_rule(work_hours);
+```
+
+Rules are checked in order and the first match wins. The end hour is included. A
+range can pass midnight, such as 22 to 6. When no rule matches, the global
+limits apply.

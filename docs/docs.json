@@ -1,0 +1,64 @@
+{
+  "$schema": "https://context7.com/schema/docs7.json",
+  "name": "gosh-dl",
+  "description": "Embeddable download engine for Rust: multi-connection HTTP/HTTPS, BitTorrent, recursive mirroring, and Metalink.",
+  "colors": {
+    "primary": "#2563EB"
+  },
+  "favicon": "/favicon.svg",
+  "navigation": {
+    "groups": [
+      {
+        "group": "Get started",
+        "pages": ["index", "quickstart", "cargo-features"]
+      },
+      {
+        "group": "Guides",
+        "pages": [
+          "managing-downloads",
+          "http-downloads",
+          "bittorrent",
+          "events",
+          "persistence",
+          "bandwidth",
+          "integrity",
+          "streaming",
+          "recursive-http",
+          "metalink"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": ["configuration", "from-aria2", "upgrading"]
+      }
+    ]
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "API reference",
+        "href": "https://docs.rs/gosh-dl"
+      },
+      {
+        "label": "GitHub",
+        "href": "https://github.com/goshitsarch-eng/gosh-dl"
+      }
+    ]
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/goshitsarch-eng/gosh-dl"
+    }
+  },
+  "agentSetup": [
+    {
+      "title": "Copy prompt",
+      "description": "Paste it into a coding agent that has Context7.",
+      "copy": "Add gosh-dl to this Rust project. Use the Context7 library /goshitsarch-eng/gosh-dl for its current documentation."
+    },
+    {
+      "title": "Copy cargo command",
+      "copy": "cargo add gosh-dl"
+    }
+  ]
+}

@@ -8,6 +8,7 @@ license = "MIT"
 repository = "https://github.com/goshitsarch-eng/gosh-dl"
 documentation = "https://docs.rs/gosh-dl"
 readme = "README.md"
+exclude = ["docs/"]
 authors = ["goshitsarch-eng"]
 keywords = ["download", "http", "bittorrent", "torrent", "async"]
 categories = ["network-programming", "asynchronous", "web-programming"]

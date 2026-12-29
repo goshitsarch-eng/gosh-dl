@@ -1,0 +1,27 @@
+---
+title: Verify and repair
+description: Check the data on disk and download damaged parts again
+---
+
+```rust
+let report = engine.verify(id).await?;
+if !report.valid {
+    println!("{} ({} bad pieces)", report.detail, report.bad_pieces);
+    engine.repair(id).await?;
+}
+```
+
+Pause a running download first; queued and active ones are rejected.
+
+| Kind | What `verify` checks | What `repair` does |
+| --- | --- | --- |
+| HTTP with a checksum | The checksum | Downloads the file again from zero |
+| HTTP without one | That the file exists and has the right size | The same |
+| Torrent | The hash of every piece | Fetches missing and damaged pieces |
+
+<Warning>
+  Without a checksum, damage that does not change the file's size is not found.
+</Warning>
+
+`repair` returns the report from before the repair and only starts the work.
+Wait for the download's `Completed` or `Failed` event to learn how it ended.
